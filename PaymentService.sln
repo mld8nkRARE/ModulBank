@@ -17,6 +17,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PaymentService.Domain.Tests
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PaymentService.Infrastructure.Tests", "tests\PaymentService.Infrastructure.Tests\PaymentService.Infrastructure.Tests.csproj", "{24DDC3DF-EB6F-4A06-AF74-80D00F068384}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PaymentService.Api.Tests", "tests\PaymentService.Api.Tests\PaymentService.Api.Tests.csproj", "{54345B64-785E-4A6A-8E24-B743199322D8}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -99,6 +101,18 @@ Global
 		{24DDC3DF-EB6F-4A06-AF74-80D00F068384}.Release|x64.Build.0 = Release|Any CPU
 		{24DDC3DF-EB6F-4A06-AF74-80D00F068384}.Release|x86.ActiveCfg = Release|Any CPU
 		{24DDC3DF-EB6F-4A06-AF74-80D00F068384}.Release|x86.Build.0 = Release|Any CPU
+		{54345B64-785E-4A6A-8E24-B743199322D8}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{54345B64-785E-4A6A-8E24-B743199322D8}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{54345B64-785E-4A6A-8E24-B743199322D8}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{54345B64-785E-4A6A-8E24-B743199322D8}.Debug|x64.Build.0 = Debug|Any CPU
+		{54345B64-785E-4A6A-8E24-B743199322D8}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{54345B64-785E-4A6A-8E24-B743199322D8}.Debug|x86.Build.0 = Debug|Any CPU
+		{54345B64-785E-4A6A-8E24-B743199322D8}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{54345B64-785E-4A6A-8E24-B743199322D8}.Release|Any CPU.Build.0 = Release|Any CPU
+		{54345B64-785E-4A6A-8E24-B743199322D8}.Release|x64.ActiveCfg = Release|Any CPU
+		{54345B64-785E-4A6A-8E24-B743199322D8}.Release|x64.Build.0 = Release|Any CPU
+		{54345B64-785E-4A6A-8E24-B743199322D8}.Release|x86.ActiveCfg = Release|Any CPU
+		{54345B64-785E-4A6A-8E24-B743199322D8}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -106,5 +120,6 @@ Global
 	GlobalSection(NestedProjects) = preSolution
 		{D2AE60C8-43FD-4C2E-AF3D-53A85A054CE0} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 		{24DDC3DF-EB6F-4A06-AF74-80D00F068384} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
+		{54345B64-785E-4A6A-8E24-B743199322D8} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 	EndGlobalSection
 EndGlobal
