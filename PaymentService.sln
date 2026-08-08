@@ -15,6 +15,8 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{0AB3BF05
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PaymentService.Domain.Tests", "tests\PaymentService.Domain.Tests\PaymentService.Domain.Tests.csproj", "{D2AE60C8-43FD-4C2E-AF3D-53A85A054CE0}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PaymentService.Infrastructure.Tests", "tests\PaymentService.Infrastructure.Tests\PaymentService.Infrastructure.Tests.csproj", "{24DDC3DF-EB6F-4A06-AF74-80D00F068384}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -85,11 +87,24 @@ Global
 		{D2AE60C8-43FD-4C2E-AF3D-53A85A054CE0}.Release|x64.Build.0 = Release|Any CPU
 		{D2AE60C8-43FD-4C2E-AF3D-53A85A054CE0}.Release|x86.ActiveCfg = Release|Any CPU
 		{D2AE60C8-43FD-4C2E-AF3D-53A85A054CE0}.Release|x86.Build.0 = Release|Any CPU
+		{24DDC3DF-EB6F-4A06-AF74-80D00F068384}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{24DDC3DF-EB6F-4A06-AF74-80D00F068384}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{24DDC3DF-EB6F-4A06-AF74-80D00F068384}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{24DDC3DF-EB6F-4A06-AF74-80D00F068384}.Debug|x64.Build.0 = Debug|Any CPU
+		{24DDC3DF-EB6F-4A06-AF74-80D00F068384}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{24DDC3DF-EB6F-4A06-AF74-80D00F068384}.Debug|x86.Build.0 = Debug|Any CPU
+		{24DDC3DF-EB6F-4A06-AF74-80D00F068384}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{24DDC3DF-EB6F-4A06-AF74-80D00F068384}.Release|Any CPU.Build.0 = Release|Any CPU
+		{24DDC3DF-EB6F-4A06-AF74-80D00F068384}.Release|x64.ActiveCfg = Release|Any CPU
+		{24DDC3DF-EB6F-4A06-AF74-80D00F068384}.Release|x64.Build.0 = Release|Any CPU
+		{24DDC3DF-EB6F-4A06-AF74-80D00F068384}.Release|x86.ActiveCfg = Release|Any CPU
+		{24DDC3DF-EB6F-4A06-AF74-80D00F068384}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
 	EndGlobalSection
 	GlobalSection(NestedProjects) = preSolution
 		{D2AE60C8-43FD-4C2E-AF3D-53A85A054CE0} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
+		{24DDC3DF-EB6F-4A06-AF74-80D00F068384} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 	EndGlobalSection
 EndGlobal
