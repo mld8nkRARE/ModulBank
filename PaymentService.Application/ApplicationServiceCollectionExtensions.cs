@@ -10,6 +10,7 @@ public static class ApplicationServiceCollectionExtensions
         services.AddScoped<CreateOperationHandler>();
         services.AddScoped<GetOperationHandler>();
         services.AddScoped<GetOperationEventsHandler>();
+        services.AddScoped<SubmitOperationHandler>();
 
         return services;
     }
