@@ -1,23 +1,214 @@
+using System.Text.Json;
+using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
+using PaymentService.Api.Contracts;
+using PaymentService.Application;
+using PaymentService.Application.Operations;
 using PaymentService.Infrastructure.Persistence;
+using Serilog;
+using Serilog.Context;
+using Serilog.Formatting.Compact;
 
 var builder = WebApplication.CreateBuilder(args);
+
+// Serilog: JSON в stdout, обогащение контекстом (CorrelationId/OperationId).
+builder.Host.UseSerilog((context, services, loggerConfiguration) => loggerConfiguration
+    .ReadFrom.Configuration(context.Configuration)
+    .Enrich.FromLogContext()
+    .WriteTo.Console(new CompactJsonFormatter()));
 
 string connectionString = builder.Configuration.GetConnectionString("Payments")
     ?? throw new InvalidOperationException("Connection string 'Payments' is not configured.");
 
 builder.Services.AddPaymentPersistence(connectionString);
+builder.Services.AddApplication();
+
+// Строгая сериализация: неизвестные поля игнорируются (поведение по умолчанию
+// System.Text.Json), лишние/неверные типы отклоняются 400 на этапе привязки.
+builder.Services.ConfigureHttpJsonOptions(options =>
+    options.SerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.CamelCase);
+
+// Тело запроса ограничено 64 КБ на всех эндпоинтах.
+builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 64 * 1024);
 
 var app = builder.Build();
 
-// Схема версионируется миграциями; Database.Migrate() накатывает её
-// одинаково в контейнере и локально (EnsureCreated не используется).
+// Глобальный обработчик исключений: полная ошибка в лог, клиенту — нейтральное
+// тело без стектрейсов и внутренних деталей. Битые тела запросов -> 400.
+app.UseExceptionHandler(exceptionHandlerApp =>
+{
+    exceptionHandlerApp.Run(async httpContext =>
+    {
+        var exception = httpContext.Features.Get<IExceptionHandlerFeature>()?.Error;
+        var logger = httpContext.RequestServices.GetRequiredService<ILoggerFactory>()
+            .CreateLogger("GlobalExceptionHandler");
+
+        switch (exception)
+        {
+            case BadHttpRequestException:
+            case JsonException:
+                logger.LogWarning("Request body could not be parsed: {ErrorType} {Message}",
+                    exception.GetType().Name, exception.Message);
+                httpContext.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await httpContext.Response.WriteAsJsonAsync(new { message = "Request body is invalid." });
+                return;
+            default:
+                logger.LogError(exception, "Unhandled exception for request {SendTraceId} {HttpMethod} {Path}",
+                    httpContext.TraceIdentifier, httpContext.Request.Method, httpContext.Request.Path);
+                httpContext.Response.StatusCode = StatusCodes.Status500InternalServerError;
+                await httpContext.Response.WriteAsJsonAsync(new { message = "Internal server error." });
+                return;
+        }
+    });
+});
+
+// Корреляция: берём/генерируем CorrelationId, событийно помечаем OperationId
+// из маршрута; обогащаем Serilog LogContext и отвечаем заголовком.
+app.UseRouting();
+app.Use(async (httpContext, next) =>
+{
+    string? correlationId = httpContext.Request.Headers["X-Correlation-ID"].FirstOrDefault();
+    string? operationId = httpContext.Request.RouteValues["operationId"] as string;
+
+    correlationId ??= operationId ?? Guid.NewGuid().ToString("N");
+    httpContext.Response.Headers.TryAdd("X-Correlation-ID", correlationId);
+
+    using (LogContext.PushProperty("CorrelationId", correlationId))
+    using (operationId is null ? null : LogContext.PushProperty("OperationId", operationId))
+    {
+        await next(httpContext);
+    }
+});
+
+// Миграции накатываются при старте одинаково в контейнере и локально.
 using (var scope = app.Services.CreateScope())
 {
     var dbContext = scope.ServiceProvider.GetRequiredService<PaymentDbContext>();
     await dbContext.Database.MigrateAsync();
 }
 
-app.MapGet("/", () => "PaymentService is running.");
+app.MapGet("/health", async (PaymentDbContext dbContext, CancellationToken requestAborted) =>
+{
+    using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(requestAborted);
+    timeoutCts.CancelAfter(TimeSpan.FromSeconds(2));
+
+    try
+    {
+        var connection = dbContext.Database.GetDbConnection();
+        await connection.OpenAsync(timeoutCts.Token);
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT 1";
+        await command.ExecuteScalarAsync(timeoutCts.Token);
+        await connection.CloseAsync();
+        return Results.Ok(new { status = "healthy" });
+    }
+    catch (OperationCanceledException)
+    {
+        return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+    }
+});
+
+app.MapPost("/operations", async (
+    CreateOperationRequest request,
+    CreateOperationHandler handler,
+    CancellationToken cancellationToken) =>
+{
+    string? validationError = ValidateCreateRequest(request);
+    if (validationError is not null)
+    {
+        return Results.BadRequest(new { message = validationError });
+    }
+
+    try
+    {
+        var operationDto = await handler.HandleAsync(new CreateOperationCommand(
+            request.OperationId!.Trim(),
+            decimal.Parse(request.Amount!, System.Globalization.CultureInfo.InvariantCulture),
+            request.Currency!.Trim(),
+            string.IsNullOrWhiteSpace(request.Description) ? null : request.Description.Trim()),
+            cancellationToken);
+
+        var response = new OperationResponse
+        {
+            OperationId = operationDto.OperationId,
+            Amount = operationDto.Amount,
+            Currency = operationDto.Currency,
+            Description = operationDto.Description,
+            Status = EnumName.ToSnapshot(operationDto.Status),
+            ProviderPaymentId = operationDto.ProviderPaymentId
+        };
+        return Results.Created($"/operations/{operationDto.OperationId}", response);
+    }
+    catch (OperationAlreadyExistsException ex)
+    {
+        return Results.Conflict(new { message = ex.Message });
+    }
+    catch (PaymentService.Domain.Operations.ProviderPaymentIdConflictException ex)
+    {
+        return Results.Conflict(new { message = ex.Message });
+    }
+});
+
+app.MapGet("/operations/{operationId}", async (
+    string operationId,
+    GetOperationHandler handler,
+    CancellationToken cancellationToken) =>
+{
+    var operation = await handler.HandleAsync(operationId, cancellationToken);
+    if (operation is null)
+    {
+        return Results.NotFound(new { message = $"Operation '{operationId}' was not found." });
+    }
+
+    return Results.Json(new OperationResponse
+    {
+        OperationId = operation.OperationId,
+        Amount = operation.Amount,
+        Currency = operation.Currency,
+        Description = operation.Description,
+        Status = EnumName.ToSnapshot(operation.Status),
+        ProviderPaymentId = operation.ProviderPaymentId
+    });
+});
+
+app.MapGet("/operations/{operationId}/events", async (
+    string operationId,
+    GetOperationEventsHandler handler,
+    CancellationToken cancellationToken) =>
+{
+    var events = await handler.HandleAsync(operationId, cancellationToken);
+    return events is null
+        ? Results.NotFound(new { message = $"Operation '{operationId}' was not found." })
+        : Results.Json(events.Select(OperationEventResponse.FromDomain));
+});
 
 app.Run();
+
+static string? ValidateCreateRequest(CreateOperationRequest request)
+{
+    if (string.IsNullOrWhiteSpace(request.OperationId))
+    {
+        return "operationId is required and must be a non-empty string.";
+    }
+
+    if (string.IsNullOrWhiteSpace(request.Amount) ||
+        !System.Text.RegularExpressions.Regex.IsMatch(request.Amount, @"^\d+(\.\d{1,2})?$"))
+    {
+        return "amount must be a decimal string in the format ^\\d+(\\.\\d{1,2})?$.";
+    }
+
+    if (!decimal.TryParse(request.Amount, System.Globalization.CultureInfo.InvariantCulture, out decimal amount) ||
+        amount <= 0)
+    {
+        return "amount must be greater than zero.";
+    }
+
+    if (!string.Equals(request.Currency, "RUB", StringComparison.Ordinal))
+    {
+        return "currency must be exactly 'RUB'.";
+    }
+
+    return null;
+}
+
+public partial class Program;
