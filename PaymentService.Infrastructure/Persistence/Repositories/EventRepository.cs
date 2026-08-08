@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore;
 using PaymentService.Application.Repositories;
 using PaymentService.Domain.Events;
 
@@ -16,5 +17,14 @@ public sealed class EventRepository : IEventRepository
     {
         _dbContext.Events.Add(operationEvent);
         return Task.CompletedTask;
+    }
+
+    public async Task<IReadOnlyList<OperationEvent>> GetByOperationIdAsync(string operationId, CancellationToken cancellationToken = default)
+    {
+        return await _dbContext.Events
+            .Where(e => e.OperationId == operationId)
+            .OrderBy(e => e.OccurredAt)
+            .ThenBy(e => e.EventId)
+            .ToListAsync(cancellationToken);
     }
 }

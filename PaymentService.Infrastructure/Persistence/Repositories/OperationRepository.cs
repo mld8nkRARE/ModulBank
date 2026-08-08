@@ -13,6 +13,18 @@ public sealed class OperationRepository : IOperationRepository
         _dbContext = dbContext;
     }
 
+    public Task AddAsync(Operation operation, CancellationToken cancellationToken = default)
+    {
+        _dbContext.Operations.Add(operation);
+        return Task.CompletedTask;
+    }
+
+    public async Task<Operation?> GetByIdAsync(string operationId, CancellationToken cancellationToken = default)
+    {
+        return await _dbContext.Operations
+            .FirstOrDefaultAsync(o => o.OperationId == operationId, cancellationToken);
+    }
+
     public async Task<Operation?> GetForUpdateAsync(string operationId, CancellationToken cancellationToken = default)
     {
         if (_dbContext.Database.CurrentTransaction is null)
