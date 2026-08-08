@@ -9,6 +9,12 @@ namespace PaymentService.Application.Repositories;
 /// </summary>
 public interface IOperationRepository
 {
+    /// <summary>Добавляет новую операцию (в рамках текущей транзакции).</summary>
+    Task AddAsync(Operation operation, CancellationToken cancellationToken = default);
+
+    /// <summary>Читает операцию без блокировки (для GET-эндпоинтов).</summary>
+    Task<Operation?> GetByIdAsync(string operationId, CancellationToken cancellationToken = default);
+
     /// <summary>
     /// Достаёт операцию с SELECT ... FOR UPDATE для сериализации конкурентных
     /// переходов. Требует, чтобы DbContext уже находился в открытой транзакции.

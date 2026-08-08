@@ -1,0 +1,16 @@
+using Microsoft.Extensions.DependencyInjection;
+using PaymentService.Application.Operations;
+
+namespace PaymentService.Application;
+
+public static class ApplicationServiceCollectionExtensions
+{
+    public static IServiceCollection AddApplication(this IServiceCollection services)
+    {
+        services.AddScoped<CreateOperationHandler>();
+        services.AddScoped<GetOperationHandler>();
+        services.AddScoped<GetOperationEventsHandler>();
+
+        return services;
+    }
+}
