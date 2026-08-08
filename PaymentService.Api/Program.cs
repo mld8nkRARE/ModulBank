@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Threading.Channels;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using PaymentService.Api.Contracts;
@@ -22,6 +23,17 @@ string connectionString = builder.Configuration.GetConnectionString("Payments")
 
 builder.Services.AddPaymentPersistence(connectionString);
 builder.Services.AddApplication();
+
+// Канал немедленной подачи в диспетчер outbox: после успешного commit'а
+// submit-ендпоинт толкает сюда operationId; полное поведение диспетчера —
+// Промт 6 (регулярный recovery-скан всё равно подберёт PENDING-записи).
+builder.Services.AddSingleton(_ => Channel.CreateBounded<string>(
+    new BoundedChannelOptions(1024)
+    {
+        FullMode = BoundedChannelFullMode.DropWrite,
+        SingleReader = true,
+        SingleWriter = false
+    }));
 
 // Строгая сериализация: неизвестные поля игнорируются (поведение по умолчанию
 // System.Text.Json), лишние/неверные типы отклоняются 400 на этапе привязки.
@@ -146,6 +158,36 @@ app.MapPost("/operations", async (
     catch (PaymentService.Domain.Operations.ProviderPaymentIdConflictException ex)
     {
         return Results.Conflict(new { message = ex.Message });
+    }
+});
+
+app.MapPost("/operations/{operationId}/submit", async (
+    string operationId,
+    SubmitOperationHandler handler,
+    Channel<string> submitChannel,
+    CancellationToken cancellationToken) =>
+{
+    var result = await handler.HandleAsync(operationId, cancellationToken);
+
+    switch (result.Kind)
+    {
+        case SubmitOutcomeKind.NotFound:
+            return Results.NotFound(new { message = $"Operation '{operationId}' was not found." });
+
+        case SubmitOutcomeKind.AlreadyProcessed:
+            return Results.Ok(OperationResponse.FromDto(result.Operation));
+
+        case SubmitOutcomeKind.Submitted:
+            // Уведомление диспетчера выполняется ПОСЛЕ commit (вне транзакции).
+            // TryWrite не блокирует: при полном канале запись отбрасывается — 
+            // recovery-скан (Промт 6) всё равно подберёт PENDING-запись из БД.
+            submitChannel.Writer.TryWrite(operationId);
+            return Results.Accepted(
+                $"/operations/{operationId}",
+                OperationResponse.FromDto(result.Operation));
+
+        default:
+            return Results.StatusCode(StatusCodes.Status500InternalServerError);
     }
 });
 

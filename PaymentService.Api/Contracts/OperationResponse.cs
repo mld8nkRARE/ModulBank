@@ -57,4 +57,17 @@ public sealed record OperationResponse
             ProviderPaymentId = operation.ProviderPaymentId
         };
     }
+
+    public static OperationResponse FromDto(PaymentService.Application.Operations.OperationDto dto)
+    {
+        return new OperationResponse
+        {
+            OperationId = dto.OperationId,
+            Amount = dto.Amount,
+            Currency = dto.Currency,
+            Description = dto.Description,
+            Status = EnumName.ToSnapshot(dto.Status),
+            ProviderPaymentId = dto.ProviderPaymentId
+        };
+    }
 }
