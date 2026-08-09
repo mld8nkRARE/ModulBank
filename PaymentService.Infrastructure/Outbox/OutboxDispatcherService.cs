@@ -213,6 +213,9 @@ public sealed class OutboxDispatcherService : BackgroundService
 
                 // Операцию читаем с FOR UPDATE в той же короткой Т1: фиксируем
                 // параметры диспетчеризации, не открывая лок на время HTTP.
+                // Источник значений — строка операции (не OutboxMessage.Payload):
+                // канон исключает рассинхронизацию с данными операции (см.
+                // комментарий к OutboxMessage.Payload).
                 var operations = scope.ServiceProvider.GetRequiredService<IOperationRepository>();
                 var operation = await operations.GetForUpdateAsync(operationId, cancellationToken);
                 if (operation is null)

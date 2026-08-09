@@ -160,6 +160,9 @@ namespace PaymentService.Infrastructure.Migrations
 
                     b.HasIndex("OperationId");
 
+                    b.HasIndex("Status", "NextAttemptAt")
+                        .HasDatabaseName("IX_outbox_messages_status_next_attempt_at");
+
                     b.ToTable("outbox_messages", null, t =>
                         {
                             t.HasCheckConstraint("ck_outbox_messages_status", "\"status\" IN ('PENDING', 'DISPATCHED', 'FAILED_RETRYABLE')");

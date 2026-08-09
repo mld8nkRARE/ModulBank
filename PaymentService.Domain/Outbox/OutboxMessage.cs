@@ -31,6 +31,17 @@ public sealed class OutboxMessage
 
     public string IdempotencyKey { get; private set; } = null!;
 
+    /// <summary>
+    /// Контрактный снимок параметров диспетчеризации (JSON: amount, currency),
+    /// записываемый в той же транзакции, что и переход в Processing.
+    ///
+    /// Диспетчер платёжную сумму НЕ пересобирает из него: источником данных для
+    /// HTTP-вызова служит строка операции, прочитанная под тем же FOR UPDATE,
+    /// что и outbox-строка в короткой фазе claim (см. OutboxDispatcherService):
+    /// это исключает рассинхронизацию с кассовыми данными операции и не требует
+    /// десериализации на каждую попытку. Payload остаётся аудиторским
+    /// дубликатом намерения (Промт 0: «payload с amount/currency»).
+    /// </summary>
     public string Payload { get; private set; } = null!;
 
     public OutboxStatus Status { get; private set; }

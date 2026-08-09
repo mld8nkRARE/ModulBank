@@ -44,5 +44,13 @@ public sealed class OutboxMessageConfiguration : IEntityTypeConfiguration<Outbox
 
         builder.Property(x => x.DispatchedAt)
             .HasColumnName("dispatched_at");
+
+        // Точка доступа к диспетчеризации — опрос due-записей диспетчером:
+        // WHERE status = 'PENDING' OR (status = 'FAILED_RETRYABLE' AND
+        // next_attempt_at <= now). Композитный индекс ускоряет этот скан при
+        // растущей таблице (кардинальность FAILED_RETRYABLE намного выше, чем
+        // PENDING, поэтому статус идёт первым).
+        builder.HasIndex(x => new { x.Status, x.NextAttemptAt })
+            .HasDatabaseName("IX_outbox_messages_status_next_attempt_at");
     }
 }
