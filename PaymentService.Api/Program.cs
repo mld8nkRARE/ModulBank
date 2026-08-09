@@ -15,6 +15,8 @@ using PaymentService.Infrastructure;
 using PaymentService.Infrastructure.Outbox;
 using PaymentService.Infrastructure.Persistence;
 using PaymentService.Infrastructure.Telemetry;
+using Polly;
+using Polly.Retry;
 using Serilog;
 using Serilog.Context;
 using Serilog.Formatting.Compact;
@@ -114,10 +116,21 @@ app.Use(async (httpContext, next) =>
 });
 
 // Миграции накатываются при старте одинаково в контейнере и локально.
+// Retry (Polly): Postgres может быть "healthy" по pg_isready, но ещё не
+// принимать новые подключения/таблицы. Фиксированная пауза 2с, до 10 попыток —
+// compose поднимается детерминированно даже без хард-ожидания готовности схемы.
 using (var scope = app.Services.CreateScope())
 {
     var dbContext = scope.ServiceProvider.GetRequiredService<PaymentDbContext>();
-    await dbContext.Database.MigrateAsync();
+    var migrationPipeline = new ResiliencePipelineBuilder()
+        .AddRetry(new RetryStrategyOptions
+        {
+            MaxRetryAttempts = 9,
+            Delay = TimeSpan.FromSeconds(2),
+            ShouldHandle = new PredicateBuilder().Handle<Exception>()
+        })
+        .Build();
+    await migrationPipeline.ExecuteAsync(async token => await dbContext.Database.MigrateAsync(token));
 }
 
 app.MapGet("/health", async (PaymentDbContext dbContext, CancellationToken requestAborted) =>

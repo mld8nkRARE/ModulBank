@@ -17,7 +17,16 @@ RUN dotnet publish PaymentService.Api/PaymentService.Api.csproj -c Release -o /a
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS final
 WORKDIR /app
+
+# curl нужен healthcheck'у compose (candidate-service).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Запуск от непривилегированного пользователя app (уже существует в aspnet-образе).
 COPY --from=build /app/publish .
+USER app
+
 ENV ASPNETCORE_URLS=http://+:8080
 EXPOSE 8080
 ENTRYPOINT ["dotnet", "PaymentService.Api.dll"]

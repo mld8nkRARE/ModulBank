@@ -1,0 +1,61 @@
+services:
+  candidate-service:
+    build:
+      context: .
+      dockerfile: PaymentService.Api/Dockerfile
+    environment:
+      ASPNETCORE_URLS: http://+:8080
+      # Адрес внешнего провайдера (эмулятор) внутри общей сети.
+      PROVIDER_URL: http://provider-simulator:8081
+      # Провайдер шлёт callback-квитанции именно сюда.
+      # ВАЖНО: appsettings.json использует ключ ConnectionStrings:Payments,
+      # поэтому переменная называется ConnectionStrings__Payments.
+      ConnectionStrings__Payments: Host=postgres;Port=5432;Database=payments;Username=payments;Password=payments
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - payment-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
+
+  provider-simulator:
+    image: ghcr.io/fintech-dev-lab/internship-provider-simulator:v0.2.0
+    environment:
+      CALLBACK_URL: http://candidate-service:8080/receipts
+    ports:
+      - "8081:8081"
+    depends_on:
+      - candidate-service
+    networks:
+      - payment-net
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: payments
+      POSTGRES_USER: payments
+      POSTGRES_PASSWORD: payments
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U payments"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - payment-net
+
+volumes:
+  postgres-data:
+    # Состояние (операции, outbox, события) живёт в Postgres: переживает
+    # удаление и повторное создание контейнеров без удаления volume.
+
+networks:
+  payment-net:
