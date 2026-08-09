@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading.Channels;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
@@ -6,6 +7,7 @@ using Microsoft.Extensions.Hosting;
 using PaymentService.Api.Contracts;
 using PaymentService.Application;
 using PaymentService.Application.Operations;
+using PaymentService.Domain.Operations;
 using PaymentService.Infrastructure;
 using PaymentService.Infrastructure.Outbox;
 using PaymentService.Infrastructure.Persistence;
@@ -227,6 +229,60 @@ app.MapGet("/operations/{operationId}/events", async (
         : Results.Json(events.Select(OperationEventResponse.FromDomain));
 });
 
+app.MapPost("/receipts", async (
+    ReceiptRequest request,
+    ApplyReceiptHandler handler,
+    ILoggerFactory loggerFactory,
+    CancellationToken cancellationToken) =>
+{
+    string? validationError = ValidateReceiptRequest(request);
+    if (validationError is not null)
+    {
+        return Results.BadRequest(new { message = validationError });
+    }
+
+    var result = request.Result switch
+    {
+        "COMPLETED" => ReceiptResult.Success,
+        _ => ReceiptResult.Rejected
+    };
+
+    var outcome = await handler.HandleAsync(
+        request.OperationId!.Trim(),
+        request.ProviderPaymentId!.Trim(),
+        result,
+        cancellationToken);
+
+    switch (outcome.Kind)
+    {
+        case ApplyReceiptOutcomeKind.NotFound:
+            // Неизвестная операция: провайдер не должен слать по ней квитанции.
+            // Логируем warning с полным телом квитанции для расследования.
+            loggerFactory.CreateLogger("ReceiptsEndpoint").LogWarning(
+                "Receipt for unknown operation ignored: {ReceiptBody}",
+                JsonSerializer.Serialize(request));
+            return Results.NotFound(new { message = $"Operation '{request.OperationId}' was not found." });
+
+        case ApplyReceiptOutcomeKind.ProviderIdConflict:
+            // Рассинхронизация с провайдером: сигнальный error в лог.
+            loggerFactory.CreateLogger("ReceiptsEndpoint").LogError(
+                "Receipt providerPaymentId mismatch: operationId={OperationId} existing={Existing} received={Received}",
+                request.OperationId, outcome.Operation.ProviderPaymentId, request.ProviderPaymentId);
+            return Results.Conflict(new
+            {
+                message = $"Receipt providerPaymentId '{request.ProviderPaymentId}' does not match operation '{request.OperationId}'."
+            });
+
+        case ApplyReceiptOutcomeKind.Applied:
+        case ApplyReceiptOutcomeKind.DuplicateIgnored:
+        case ApplyReceiptOutcomeKind.LateConflictIgnored:
+            return Results.NoContent();
+
+        default:
+            return Results.StatusCode(StatusCodes.Status500InternalServerError);
+    }
+});
+
 app.Run();
 
 static string? ValidateCreateRequest(CreateOperationRequest request)
@@ -251,6 +307,27 @@ static string? ValidateCreateRequest(CreateOperationRequest request)
     if (!string.Equals(request.Currency, "RUB", StringComparison.Ordinal))
     {
         return "currency must be exactly 'RUB'.";
+    }
+
+    return null;
+}
+
+static string? ValidateReceiptRequest(ReceiptRequest request)
+{
+    if (string.IsNullOrWhiteSpace(request.ProviderPaymentId))
+    {
+        return "providerPaymentId is required and must be a non-empty string.";
+    }
+
+    if (string.IsNullOrWhiteSpace(request.OperationId))
+    {
+        return "operationId is required and must be a non-empty string.";
+    }
+
+    if (!string.Equals(request.Result, "COMPLETED", StringComparison.Ordinal) &&
+        !string.Equals(request.Result, "REJECTED", StringComparison.Ordinal))
+    {
+        return "result must be either 'COMPLETED' or 'REJECTED'.";
     }
 
     return null;

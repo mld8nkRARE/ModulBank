@@ -11,6 +11,7 @@ public static class ApplicationServiceCollectionExtensions
         services.AddScoped<GetOperationHandler>();
         services.AddScoped<GetOperationEventsHandler>();
         services.AddScoped<SubmitOperationHandler>();
+        services.AddScoped<ApplyReceiptHandler>();
 
         return services;
     }
