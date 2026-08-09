@@ -18,7 +18,7 @@ namespace PaymentService.Infrastructure.Tests;
 /// </summary>
 public sealed class ProviderPaymentClientTests : IDisposable
 {
-    private const string ExpectedBody = "{\"operationId\":\"op-123\",\"amount\":123.45,\"currency\":\"RUB\"}";
+    private const string ExpectedBody = "{\"operationId\":\"op-123\",\"amount\":\"123.45\",\"currency\":\"RUB\"}";
 
     private readonly WireMockServer _server = WireMockServer.Start();
     private readonly ILoggerFactory _loggerFactory;

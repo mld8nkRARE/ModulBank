@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using PaymentService.Domain.Events;
 using PaymentService.Domain.Operations;
 using PaymentService.Domain.Outbox;
 using PaymentService.Infrastructure.Outbox;
@@ -33,6 +34,10 @@ public sealed class OutboxDispatcherTests : IClassFixture<PostgresContainerFixtu
     private readonly PostgresContainerFixture _fixture;
     private readonly WireMockServer _provider = WireMockServer.Start();
     private readonly List<IHost> _hosts = new();
+
+    private readonly ManualResetEventSlim _overlapSecondArrived = new();
+    private readonly ManualResetEventSlim _overlapRelease = new();
+    private int _overlapArrivals;
 
     public OutboxDispatcherTests(PostgresContainerFixture fixture)
     {
@@ -105,7 +110,7 @@ public sealed class OutboxDispatcherTests : IClassFixture<PostgresContainerFixtu
         string operationId = $"op-retry-{Guid.NewGuid():N}"[..40];
         await SeedProcessingOperationWithOutboxRowAsync(operationId, 33.33m);
 
-        string expectedBody = $$"""{"operationId":"{{operationId}}","amount":33.33,"currency":"RUB"}""";
+        string expectedBody = $$"""{"operationId":"{{operationId}}","amount":"33.33","currency":"RUB"}""";
 
         // Первая попытка обрывается 503-м, диспетчер (внутри клиента) делает
         // вторую — уже успешную. Все попытки должны нести одинаковый
@@ -157,7 +162,7 @@ public sealed class OutboxDispatcherTests : IClassFixture<PostgresContainerFixtu
         Assert.Equal(OperationStatus.Processing, operation.Status);
     }
 
-    [Fact]
+[Fact]
     public async Task StopAsync_DuringSlowProviderCall_FinishesWithinShutdownTimeout_Cleanly()
     {
         await CleanupOutboxRowsAsync();
@@ -195,6 +200,145 @@ public sealed class OutboxDispatcherTests : IClassFixture<PostgresContainerFixtu
 
         var row = await checkContext.OutboxMessages.SingleAsync(m => m.OperationId == operationId);
         Assert.NotEqual(OutboxStatus.Dispatched, row.Status);
+    }
+
+    /// <summary>
+    /// Тест lock-window в двухфазном диспетчере: во время HTTP-вызова к
+    /// провайдеру строка outbox НЕ находится под FOR UPDATE. Пробник из
+    /// отдельного сеанса Postgres пытается взять строку под lock прямо ВНУТРИ
+    /// обработчика WireMock'а (т.е. пока диспетчер ждёт ответа) — при старом
+    /// дизайне (транзакция держится на время HTTP) пробник блокировался бы
+    /// до таймаута и тест падал.
+    /// </summary>
+    [Fact]
+    public async Task DispatchDoesNotHoldRowLock_DuringProviderHttpCall()
+    {
+        await CleanupOutboxRowsAsync();
+
+        string operationId = $"op-probe-{Guid.NewGuid():N}"[..40];
+        await SeedProcessingOperationWithOutboxRowAsync(operationId, 123.45m);
+
+        var probe = new LockProbeResult();
+        _provider.Given(Request.Create().WithPath("/payments").UsingPost())
+            .RespondWith(Response.Create().WithCallback(_ =>
+            {
+                probe = TryAcquireOutboxRowLock(operationId, TimeSpan.FromSeconds(2));
+                return new ResponseMessage
+                {
+                    StatusCode = 200,
+                    BodyData = new BodyData
+                    {
+                        DetectedBodyType = BodyType.String,
+                        BodyAsString = """{"providerPaymentId":"pp-probe-1"}"""
+                    }
+                };
+            }));
+
+        using var host = await StartDispatcherHostAsync(
+            pollInterval: TimeSpan.FromMilliseconds(200));
+
+        await WaitUntilAsync(async () =>
+        {
+            await using var context = _fixture.CreateContext();
+            var row = await context.OutboxMessages.SingleOrDefaultAsync(m => m.OperationId == operationId);
+            return row?.Status == OutboxStatus.Dispatched;
+        }, TimeSpan.FromSeconds(15), "диспетчер доставил travel через двухфазный сценарий");
+
+        Assert.True(
+            probe.Acquired,
+            $"во время HTTP-вызова строку outbox не удалось залочить: {probe.Error}");
+        Assert.Single(ProviderRequests());
+    }
+
+    /// <summary>
+    /// Тест реальной конкурентности двух воркеров (два инстанса диспетчера)
+    /// на одной outbox-строке с перекрывающимися HTTP-окнами. Оба воркера
+    /// входят в окно (T1 закоммичена, локов нет — это и есть новое поведение),
+    /// но фаза Т2 применить результат может только одна: второй воркер видит
+    /// строку уже DISPATCHED (или занятой) и пропускает application —
+    /// ровно один ProviderAccepted-эффект.
+    /// </summary>
+    [Fact]
+    public async Task TwoWorkers_OverlappingHttpWindows_ExactlyOneApplyEffect()
+    {
+        await CleanupOutboxRowsAsync();
+
+        string operationId = $"op-overlap-{Guid.NewGuid():N}"[..40];
+        await SeedProcessingOperationWithOutboxRowAsync(operationId, 555m);
+
+        _overlapArrivals = 0;
+        _overlapSecondArrived.Reset();
+        _overlapRelease.Reset();
+
+        // Оба POST входят в handler; первый ждёт, пока появится второй.
+        // Важно: суммарное ожидание должно укладываться в 5-секундный таймаут
+        // одного HTTP-вызова HttpClientPaymentClient — иначе клиент оборвёт
+        // заблокированный вызов и начнёт повторный с новым подвижным окном.
+        _provider.Given(Request.Create().WithPath("/payments").UsingPost())
+            .RespondWith(Response.Create().WithCallback(_ =>
+            {
+                int arrival = Interlocked.Increment(ref _overlapArrivals);
+                if (arrival == 1)
+                {
+                    if (!_overlapSecondArrived.Wait(TimeSpan.FromMilliseconds(3000)))
+                    {
+                        _overlapRelease.Set();
+                        return new ResponseMessage
+                        {
+                            StatusCode = 200,
+                            BodyData = new BodyData
+                            {
+                                DetectedBodyType = BodyType.String,
+                                BodyAsString = """{"providerPaymentId":"pp-overlap"}"""
+                            }
+                        };
+                    }
+                }
+                else
+                {
+                    _overlapSecondArrived.Set();
+                }
+
+                _overlapRelease.Wait(TimeSpan.FromMilliseconds(300));
+                return new ResponseMessage
+                {
+                    StatusCode = 200,
+                    BodyData = new BodyData
+                    {
+                        DetectedBodyType = BodyType.String,
+                        BodyAsString = """{"providerPaymentId":"pp-overlap"}"""
+                    }
+                };
+            }));
+
+        using var host1 = await StartDispatcherHostAsync(pollInterval: TimeSpan.FromMilliseconds(200));
+
+        // Первый воркер успел заclaim'ить и уйти в HTTP-ожидание второго.
+        await Task.Delay(TimeSpan.FromSeconds(1));
+
+        using var host2 = await StartDispatcherHostAsync(pollInterval: TimeSpan.FromMilliseconds(200));
+
+        await WaitUntilAsync(async () =>
+        {
+            await using var context = _fixture.CreateContext();
+            var row = await context.OutboxMessages.SingleOrDefaultAsync(m => m.OperationId == operationId);
+            return row?.Status == OutboxStatus.Dispatched;
+        }, TimeSpan.FromSeconds(20), "строка доставлена одним из воркеров");
+
+        Assert.True(
+            _overlapArrivals >= 2,
+            $"ожидалось перекрытие двух HTTP-окон, пришло {_overlapArrivals} вызов(ов)");
+
+        await using var checkContext = _fixture.CreateContext();
+        var operation = await checkContext.Operations.SingleAsync(o => o.OperationId == operationId);
+        Assert.Equal(OperationStatus.Processing, operation.Status);
+        Assert.Equal("pp-overlap", operation.ProviderPaymentId);
+
+        // Ровно один ProviderAccepted: второй воркер в фазе Т2 увидел
+        // устаревшее состояние и не применил результат.
+        var appliedEvents = await checkContext.Events
+            .CountAsync(e => e.OperationId == operationId && e.Type == EventType.ProviderAccepted);
+        Assert.Equal(1, appliedEvents);
     }
 
     private async Task CleanupOutboxRowsAsync()
@@ -253,6 +397,47 @@ public sealed class OutboxDispatcherTests : IClassFixture<PostgresContainerFixtu
         await host.StartAsync();
         _hosts.Add(host);
         return host;
+    }
+
+    /// <summary>
+    /// From an independent Postgres session, tries to take the outbox row under
+    /// FOR UPDATE. Success before the timeout = the row is NOT locked by the
+    /// dispatcher (no transaction is held across the provider HTTP call).
+    /// Failure = another session (the dispatcher) holds the lock on the row.
+    /// </summary>
+    private LockProbeResult TryAcquireOutboxRowLock(string operationId, TimeSpan timeout)
+    {
+        var result = new LockProbeResult();
+        try
+        {
+            using var probeContext = _fixture.CreateContext();
+            var connection = probeContext.Database.GetDbConnection();
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandTimeout = (int)timeout.TotalSeconds;
+            command.CommandText = "SELECT 1 FROM outbox_messages WHERE operation_id = @p FOR UPDATE";
+            var parameter = command.CreateParameter();
+            parameter.ParameterName = "p";
+            parameter.Value = operationId;
+            command.Parameters.Add(parameter);
+
+            object? scalar = command.ExecuteScalar();
+            result.Acquired = scalar is not null;
+        }
+        catch (Exception ex)
+        {
+            result.Acquired = false;
+            result.Error = ex.Message;
+        }
+
+        return result;
+    }
+
+    private sealed class LockProbeResult
+    {
+        public bool Acquired { get; set; }
+
+        public string Error { get; set; } = "";
     }
 
     private WireMock.Logging.ILogEntry[] ProviderRequests()

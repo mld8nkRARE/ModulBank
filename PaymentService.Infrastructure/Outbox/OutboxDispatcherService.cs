@@ -27,18 +27,30 @@ namespace PaymentService.Infrastructure.Outbox;
 ///    отправку» — работает одинаково при обычной работе и сразу после старта
 ///    контейнера после падения.
 ///
-/// Каждая строка на момент обработки удерживает собственную транзакцию с
-/// FOR UPDATE (claim). Успех — outbox → Dispatched; Transient — attempt_count++
-/// и повтор через экспоненциальный backoff с джиттером, статус операции
-/// остаётся PROCESSING (сетевой сбой не приводит к ложному отказу);
-/// успешный ответ с providerPaymentId проставляется на операции в той же
-/// транзакции с событием ProviderAccepted (статус при этом не трогается —
-/// финал определяет только callback провайдера).
+/// Обработка одной строки разбита на ДВЕ КОРОТКИЕ транзакции с HTTP-вызовом
+/// строго между ними (вне всяких транзакций и блокировок):
+///  - Транзакция №1 (claim): FOR UPDATE SKIP LOCKED строки outbox +
+///    FOR UPDATE строки операции, фиксирует параметры диспетчеризации
+///    (amount, currency) и коммитится СРАЗУ — локальные блокировки
+///    освобождаются ДО сетевого вызова.
+///  - HTTP POST провайдера: без транзакции, без зафиксированных локов БД.
+///  - Транзакция №2 (apply): повторный FOR UPDATE outbox-строки и операции,
+///    re-check, что никто между фазами не изменил их согласованно (другой
+///    прогон уже мог доставить: строка уже DISPATCHED или занята — тогда
+///    результат не применяем и выходим), применение исхода (статусы,
+///    attempt_count, ProviderAccepted-событие), commit.
+///
+/// Успех — outbox → Dispatched; Transient — attempt_count++ и повтор через
+/// экспоненциальный backoff с джиттером, статус операции остаётся PROCESSING
+/// (сетевой сбой не приводит к ложному отказу); успешный ответ с
+/// providerPaymentId проставляется на операции с событием ProviderAccepted
+/// (финальный статус определяет только callback провайдера).
 ///
 /// Graceful shutdown: по сигналу остановки источники перестают брать новую
-/// работу, а начатый HTTP-вызов получает окно <see cref="OutboxDispatcherOptions.ShutdownGracePeriod"/>
-/// (дефолт 8 с), после которого принудительно отменяется. Класс не бросает
-/// исключений из фоновых циклов.
+/// работу, а начатый HTTP-вызов получает окно
+/// <see cref="OutboxDispatcherOptions.ShutdownGracePeriod"/> (дефолт 8 с),
+/// после которого принудительно отменяется. Класс не бросает исключений из
+/// фоновых циклов.
 /// </summary>
 public sealed class OutboxDispatcherService : BackgroundService
 {
@@ -46,7 +58,7 @@ public sealed class OutboxDispatcherService : BackgroundService
     private readonly Channel<PendingItem> _claims =
         Channel.CreateUnbounded<PendingItem>(new UnboundedChannelOptions { SingleReader = true });
 
-    /// <summary>operationId, уже поставленные в очередь или в работе — cross-полной гонки двух источников.</summary>
+    /// <summary>operationId, уже поставленные в очередь или в работе — защита от гонки двух источников.</summary>
     private readonly ConcurrentDictionary<string, byte> _inFlight = new();
 
     private readonly OutboxDispatcherOptions _options;
@@ -89,8 +101,8 @@ public sealed class OutboxDispatcherService : BackgroundService
         await draining;
 
         // Claim'ы, не попавшие в обработку до остановки, освобождаем:
-        // их строки откатятся в PENDING/FAILED_RETRYABLE и будут подхвачены
-        // recovery-сканом после следующего старта.
+        // их строки остались PENDING и будут подхвачены recovery-сканом
+        // после следующего старта (Т1 уже закоммичена — без активных локов).
         while (_claims.Reader.TryRead(out PendingItem? leftover))
         {
             _inFlight.TryRemove(leftover.OperationId, out _);
@@ -162,16 +174,18 @@ public sealed class OutboxDispatcherService : BackgroundService
     }
 
     /// <summary>
-    /// Claim строки outbox: сторожевой <c>_inFlight</c> обеспечивает один
-    /// источник для записи, транзакция с FOR UPDATE SKIP LOCKED удерживает её
-    /// от других прогонов до фиксации результата. Родившийся claim передаётся
-    /// в общую очередь обработки.
+    /// Claim строки outbox — фаза Т1 (короткая): сторожевой <c>_inFlight</c>
+    /// обеспечивает один источник для записи, транзакция с FOR UPDATE
+    /// SKIP LOCKED удерживает строку ровно на время чтения параметров
+    /// диспетчеризации и СРАЗУ коммитится (все локки снимаются до HTTP).
+    /// Родившийся claim передаётся в общую очередь обработки БЕЗ открытой
+    /// транзакции.
     /// </summary>
     private async Task ClaimAndEnqueueAsync(string operationId, CancellationToken cancellationToken)
     {
         if (!_inFlight.TryAdd(operationId, 0))
         {
-            // Запись уже в работе (по быстрому пути или сканому) — второй
+            // Запись уже в работе (по быстрому пути или скану) — второй
             // источник HTTP-вызов для неё не делает.
             _logger.LogDebug("Outbox row {OperationId} already claimed by another source; skipping", operationId);
             return;
@@ -192,12 +206,34 @@ public sealed class OutboxDispatcherService : BackgroundService
                 if (row is null)
                 {
                     // Уже Dispatched другим прогоном или FAILED_RETRYABLE с
-                    // будущей next_attempt_at — claim#снимаем без побочек.
+                    // будущей next_attempt_at — claim снимаем без побочек.
                     await transaction.RollbackAsync(CancellationToken.None);
                     return;
                 }
 
-                var item = new PendingItem(operationId, scope, transaction, row, _logger);
+                // Операцию читаем с FOR UPDATE в той же короткой Т1: фиксируем
+                // параметры диспетчеризации, не открывая лок на время HTTP.
+                var operations = scope.ServiceProvider.GetRequiredService<IOperationRepository>();
+                var operation = await operations.GetForUpdateAsync(operationId, cancellationToken);
+                if (operation is null)
+                {
+                    // Строка ссылается на отсутствующую операцию: доставлять
+                    // нечего, помечаем сразу (всё в короткой Т1) и выходим.
+                    _logger.LogError(
+                        "Outbox row {OperationId} references a missing operation; marking dispatched to stop retries",
+                        operationId);
+                    row.MarkDispatched(DateTimeOffset.UtcNow);
+                    await unitOfWork.SaveChangesAsync(cancellationToken);
+                    await transaction.CommitAsync(CancellationToken.None);
+                    return;
+                }
+
+                var item = new PendingItem(
+                    operationId, operation.Amount, operation.Currency, scope);
+
+                // Фаза Т1 завершена: коммитим СРАЗУ — локки outbox-строки и
+                // операции отпущены ДО сетевого вызова провайдера.
+                await transaction.CommitAsync(CancellationToken.None);
                 await _claims.Writer.WriteAsync(item, cancellationToken);
                 transferred = true;
             }
@@ -205,15 +241,9 @@ public sealed class OutboxDispatcherService : BackgroundService
             {
                 if (!transferred)
                 {
-                    try
-                    {
-                        await transaction.RollbackAsync(CancellationToken.None);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogDebug(ex, "Claim rollback failed for {OperationId}", operationId);
-                    }
-
+                    // Транзакция либо закрыта выше в null-ветках (уже
+                    // rollback/commit), либо ни разу не коммитилась — dispose
+                    // незакоммиченной транзакции EF сам откатывает.
                     await transaction.DisposeAsync();
                 }
             }
@@ -237,7 +267,7 @@ public sealed class OutboxDispatcherService : BackgroundService
     }
 
     /// <summary>
-    /// Потребитель очереди claim's. По сигналу остановки новые claim'ы не
+    /// Потребитель очереди claim'ов. По сигналу остановки новые claim'ы не
     /// принимаются, текущий HTTP-вызов получает grace-окно
     /// <see cref="OutboxDispatcherOptions.ShutdownGracePeriod"/>.
     /// </summary>
@@ -307,95 +337,142 @@ public sealed class OutboxDispatcherService : BackgroundService
     }
 
     /// <summary>
-    /// Обработка одной outbox-строки (её claim-транзакция уже открыта и строка
-    /// заблокирована FOR UPDATE): вызов провайдера, ветвление по исходу,
-    /// фиксация результата в той же транзакции.
+    /// Обработка одного claim'а: HTTP-вызов провайдера выполняется СТРОГО ВНЕ
+    /// транзакций (Т1 уже закоммичена, locks освобождены), после чего фаза Т2
+    /// снова блокирует outbox-строку и операцию (FOR UPDATE), перепроверяет,
+    /// что состояние всё ещё согласованно (никто не доставил строку между
+    /// фазами), и применяет результат.
     /// </summary>
     private async Task ProcessItemAsync(PendingItem item, CancellationToken cancellationToken)
     {
+        // Вызов провайдера вне транзакции: параметры диспетчеризации
+        // зафиксированы в короткой Т1; исключения клиент не бросает —
+        // Transient возвращает исчерпание внутренних ретраев.
+        var dispatchStopwatch = Stopwatch.StartNew();
+        ProviderSubmitResult submit = await _provider.SubmitPaymentAsync(
+            item.OperationId, item.Amount, item.Currency, cancellationToken);
+        dispatchStopwatch.Stop();
+
         var services = item.Scope.ServiceProvider;
+        var outbox = services.GetRequiredService<IOutboxRepository>();
         var operations = services.GetRequiredService<IOperationRepository>();
         var events = services.GetRequiredService<IEventRepository>();
         var unitOfWork = services.GetRequiredService<IUnitOfWork>();
 
-        if (item.Row.Status == OutboxStatus.Dispatched)
+        // Фаза Т2 (короткая): re-check + применение результата.
+        ITransaction? transaction = null;
+        bool applied = false;
+        try
         {
-            // Другой прогон уже доставил — коммитить нечего, транзакция
-            // просто без изменений.
-            _logger.LogDebug("Outbox row {OperationId} already dispatched; skipping", item.OperationId);
-            return;
-        }
+            transaction = await unitOfWork.BeginTransactionAsync(cancellationToken);
 
-        // Операцию держим FOR UPDATE в той же транзакции: сериализация с событием
-        // callback'а провайдера (гонка «callback раньше HTTP-ответа»).
-        var operation = await operations.GetForUpdateAsync(item.OperationId, cancellationToken);
-        if (operation is null)
+            // Повторный claim FOR UPDATE SKIP LOCKED. Если между фазами другой
+            // прогон уже доставил строку (DISPATCHED) или занял её — запрос
+            // вернёт null, и мы НЕ применяем результат (HTTP уже отдан, но
+            // эффект в нашей БД — нулевой; повторный HTTP идемпотентен для
+            // провайдера через Idempotency-Key).
+            var row = await outbox.GetForUpdateByOperationIdAsync(
+                item.OperationId, DateTimeOffset.UtcNow, cancellationToken);
+
+            if (row is not null)
+            {
+                // Свежее состояние операции после HTTP-вызова: ранний callback
+                // провайдера мог успеть её финализировать (гонка «callback
+                // раньше HTTP-ответа»).
+                var operation = await operations.GetForUpdateAsync(item.OperationId, cancellationToken);
+                if (operation is null)
+                {
+                    _logger.LogError(
+                        "Outbox row {OperationId} references a missing operation; marking dispatched to stop retries",
+                        item.OperationId);
+                    row.MarkDispatched(DateTimeOffset.UtcNow);
+                }
+                else
+                {
+                    int dispatchAttempt = row.AttemptCount + 1;
+                    switch (submit.Status)
+                    {
+                        case ProviderSubmitStatus.Accepted:
+                            await ApplyProviderAcceptedAsync(
+                                operation, submit.ProviderPaymentId!, events, cancellationToken);
+                            row.MarkDispatched(DateTimeOffset.UtcNow);
+                            _logger.LogInformation(
+                                "Outbox row dispatched: operationId={OperationId} providerPaymentId={ProviderPaymentId} attempt={Attempt} outcome={Outcome} durationMs={DurationMs:F0}",
+                                item.OperationId, submit.ProviderPaymentId, dispatchAttempt, "Accepted",
+                                dispatchStopwatch.Elapsed.TotalMilliseconds);
+                            break;
+
+                        case ProviderSubmitStatus.Transient:
+                            // Прямое требование: «сетевой сбой не приводит к ложному
+                            // отказу» — операция остаётся PROCESSING, backoff решает,
+                            // когда повторимся.
+                            row.RegisterAttempt();
+                            row.MarkFailedRetryable(
+                                DateTimeOffset.UtcNow + OutboxBackoff.ForAttempt(row.AttemptCount));
+                            _logger.LogWarning(
+                                "Outbox row scheduled for retry: operationId={OperationId} providerPaymentId={ProviderPaymentId} attempt={Attempt} outcome={Outcome} durationMs={DurationMs:F0} nextAttemptAt={NextAttemptAt} reason={Reason}",
+                                item.OperationId, submit.ProviderPaymentId, dispatchAttempt, "TransientFailure",
+                                dispatchStopwatch.Elapsed.TotalMilliseconds, row.NextAttemptAt, submit.Reason);
+                            break;
+
+                        case ProviderSubmitStatus.Fatal:
+                            // Осмысленный отказ провайдера: операция остаётся
+                            // PROCESSING (финал — только за callback'ом), запись
+                            // перечитывается позднее.
+                            row.RegisterAttempt();
+                            row.MarkFailedRetryable(DateTimeOffset.UtcNow + OutboxBackoff.FatalReexamineInterval);
+                            _logger.LogError(
+                                "Outbox row hit fatal provider result: operationId={OperationId} attempt={Attempt} outcome={Outcome} durationMs={DurationMs:F1} reason={Reason}",
+                                item.OperationId, dispatchAttempt, "Fatal",
+                                dispatchStopwatch.Elapsed.TotalMilliseconds, submit.Reason);
+                            break;
+
+                        default:
+                            throw new InvalidOperationException($"Unknown provider submit status: {submit.Status}");
+                    }
+                }
+
+                await unitOfWork.SaveChangesAsync(cancellationToken);
+                await transaction.CommitAsync(CancellationToken.None);
+                applied = true;
+            }
+            else
+            {
+                // Строка уже не принадлежит нам (DISPATCHED другим прогоном или
+                // занята/не созрела) — коммитить нечего, выходим через пустой
+                // rollback: изменения в БД не вносятся.
+                _logger.LogDebug(
+                    "Outbox row {OperationId} is no longer claimable in apply phase; skipping result application",
+                    item.OperationId);
+            }
+        }
+        finally
         {
-            _logger.LogError(
-                "Outbox row {OperationId} references a missing operation; marking dispatched to stop retries",
-                item.OperationId);
-            item.Row.MarkDispatched(DateTimeOffset.UtcNow);
-            await unitOfWork.SaveChangesAsync(cancellationToken);
-            await item.Transaction.CommitAsync(cancellationToken);
-            item.Finished = true;
-            return;
+            if (!applied && transaction is not null)
+            {
+                try
+                {
+                    await transaction.RollbackAsync(CancellationToken.None);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Apply-phase rollback failed for {OperationId}", item.OperationId);
+                }
+            }
+
+            if (transaction is not null)
+            {
+                await transaction.DisposeAsync();
+            }
         }
-
-// Сам вызов провайдера: amount/currency берём из операции. Исключения
-        // клиент не бросает, Transient возвращает исчерпание ретраев.
-        var dispatchStopwatch = Stopwatch.StartNew();
-        ProviderSubmitResult submit = await _provider.SubmitPaymentAsync(
-            operation.OperationId, operation.Amount, operation.Currency, cancellationToken);
-        dispatchStopwatch.Stop();
-        int dispatchAttempt = item.Row.AttemptCount + 1;
-
-        switch (submit.Status)
-        {
-            case ProviderSubmitStatus.Accepted:
-                await ApplyProviderAcceptedAsync(operation, submit.ProviderPaymentId!, events, cancellationToken);
-                item.Row.MarkDispatched(DateTimeOffset.UtcNow);
-                _logger.LogInformation(
-                    "Outbox row dispatched: operationId={OperationId} providerPaymentId={ProviderPaymentId} attempt={Attempt} outcome={Outcome} durationMs={DurationMs:F0}",
-                    item.OperationId, submit.ProviderPaymentId, dispatchAttempt, "Accepted",
-                    dispatchStopwatch.Elapsed.TotalMilliseconds);
-                break;
-
-            case ProviderSubmitStatus.Transient:
-                // Прямое требование: «сетевой сбой не приводит к ложному отказу» —
-                // операция остаётся PROCESSING, backoff решает, когда повторимся.
-                item.Row.RegisterAttempt();
-                item.Row.MarkFailedRetryable(
-                    DateTimeOffset.UtcNow + OutboxBackoff.ForAttempt(item.Row.AttemptCount));
-                _logger.LogWarning(
-                    "Outbox row scheduled for retry: operationId={OperationId} providerPaymentId={ProviderPaymentId} attempt={Attempt} outcome={Outcome} durationMs={DurationMs:F0} nextAttemptAt={NextAttemptAt} reason={Reason}",
-                    item.OperationId, submit.ProviderPaymentId, dispatchAttempt, "TransientFailure",
-                    dispatchStopwatch.Elapsed.TotalMilliseconds, item.Row.NextAttemptAt, submit.Reason);
-                break;
-
-            case ProviderSubmitStatus.Fatal:
-                // Осмысленный отказ провайдера: операция остаётся PROCESSING
-                // (финал — только за callback'ом), запись перечитывается позднее.
-                item.Row.RegisterAttempt();
-                item.Row.MarkFailedRetryable(DateTimeOffset.UtcNow + OutboxBackoff.FatalReexamineInterval);
-                _logger.LogError(
-                    "Outbox row hit fatal provider result: operationId={OperationId} attempt={Attempt} outcome={Outcome} durationMs={DurationMs:F1} reason={Reason}",
-                    item.OperationId, dispatchAttempt, "Fatal", dispatchStopwatch.Elapsed.TotalMilliseconds, submit.Reason);
-                break;
-
-            default:
-                throw new InvalidOperationException($"Unknown provider submit status: {submit.Status}");
-        }
-
-        await unitOfWork.SaveChangesAsync(cancellationToken);
-        await item.Transaction.CommitAsync(cancellationToken);
-        item.Finished = true;
     }
 
     /// <summary>
     /// «Провайдер принял платёж»: проставляем providerPaymentId и событие
     /// ProviderAccepted. Если операция уже финализирована ранним callback'ом —
     /// статус не трогаем; providerPaymentId ставим, только если он ещё не
-    /// занят (и не конфликтует). Финальный статус операции вне нашей компетенции.
+    /// занят (и не конфликтует). Финальный статус операции вне нашей
+    /// компетенции.
     /// </summary>
     private async Task ApplyProviderAcceptedAsync(
         Operation operation, string providerPaymentId, IEventRepository events, CancellationToken cancellationToken)
@@ -429,52 +506,29 @@ public sealed class OutboxDispatcherService : BackgroundService
             operation.OperationId, operation.ProviderPaymentId, providerPaymentId);
     }
 
-    /// <summary>Удерживает claim outbox-строки: транзакция, scope и строку, переданные источником.</summary>
-    private sealed class PendingItem
+    /// <summary>
+    /// Claim outbox-строки между фазой Т1 и применением результата (Т2):
+    /// носит только параметры диспетчеризации, зафиксированные в Т1,
+    /// и scope; открытой транзакции в руках у обработчика НЕТ.
+    /// </summary>
+    private sealed class PendingItem : IAsyncDisposable
     {
-        private readonly ILogger _logger;
-
-        public PendingItem(
-            string operationId,
-            AsyncServiceScope scope,
-            ITransaction transaction,
-            OutboxMessage row,
-            ILogger logger)
+        public PendingItem(string operationId, decimal amount, string currency, AsyncServiceScope scope)
         {
             OperationId = operationId;
+            Amount = amount;
+            Currency = currency;
             Scope = scope;
-            Transaction = transaction;
-            Row = row;
-            _logger = logger;
         }
 
         public string OperationId { get; }
 
+        public decimal Amount { get; }
+
+        public string Currency { get; }
+
         public AsyncServiceScope Scope { get; }
 
-        public ITransaction Transaction { get; }
-
-        public OutboxMessage Row { get; }
-
-        /// <summary>true, когда транзакция уже закоммичена — откатывать нечего.</summary>
-        public bool Finished { get; set; }
-
-        public async ValueTask DisposeAsync()
-        {
-            if (!Finished)
-            {
-                try
-                {
-                    await Transaction.RollbackAsync(CancellationToken.None);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogDebug(ex, "Rollback of unclaimed outbox row failed: operationId={OperationId}", OperationId);
-                }
-            }
-
-            await Transaction.DisposeAsync();
-            await Scope.DisposeAsync();
-        }
+        public ValueTask DisposeAsync() => Scope.DisposeAsync();
     }
 }

@@ -77,8 +77,13 @@ public sealed class HttpClientPaymentClient : IProviderPaymentClient
     {
         // Сериализация строго один раз: контракт на провайдера неизменен
         // между попытками, чтобы под одним Idempotency-Key не уехали разные тела.
+        // amount передаётся строкой с фиксированной точностью 2 знака (0.00):
+        // provider-simulator отклоняет JSON-числа для amount — строгий тип string.
         string payload = JsonSerializer.Serialize(
-            new ProviderSubmitContract(operationId, amount, currency),
+            new ProviderSubmitContract(
+                operationId,
+                amount.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture),
+                currency),
             JsonOptions);
 
         int attempts = 0;
@@ -218,6 +223,6 @@ public sealed class HttpClientPaymentClient : IProviderPaymentClient
     private static string Truncate(string value, int maxLength)
         => value.Length <= maxLength ? value : value[..maxLength];
 
-    /// <summary>Контракт тела запроса к провайдеру (строгий набор полей).</summary>
-    private sealed record ProviderSubmitContract(string OperationId, decimal Amount, string Currency);
+    /// <summary>Контракт тела запроса к провайдеру (строгий набор полей; amount — строка).</summary>
+    private sealed record ProviderSubmitContract(string OperationId, string Amount, string Currency);
 }
