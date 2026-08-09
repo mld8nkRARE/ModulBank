@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Threading.Channels;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
@@ -340,10 +341,13 @@ public sealed class OutboxDispatcherService : BackgroundService
             return;
         }
 
-        // Сам вызов провайдера: amount/ currency берём из операции. Исключения
+// Сам вызов провайдера: amount/currency берём из операции. Исключения
         // клиент не бросает, Transient возвращает исчерпание ретраев.
+        var dispatchStopwatch = Stopwatch.StartNew();
         ProviderSubmitResult submit = await _provider.SubmitPaymentAsync(
             operation.OperationId, operation.Amount, operation.Currency, cancellationToken);
+        dispatchStopwatch.Stop();
+        int dispatchAttempt = item.Row.AttemptCount + 1;
 
         switch (submit.Status)
         {
@@ -351,8 +355,9 @@ public sealed class OutboxDispatcherService : BackgroundService
                 await ApplyProviderAcceptedAsync(operation, submit.ProviderPaymentId!, events, cancellationToken);
                 item.Row.MarkDispatched(DateTimeOffset.UtcNow);
                 _logger.LogInformation(
-                    "Outbox row dispatched: operationId={OperationId} providerPaymentId={ProviderPaymentId}",
-                    item.OperationId, submit.ProviderPaymentId);
+                    "Outbox row dispatched: operationId={OperationId} providerPaymentId={ProviderPaymentId} attempt={Attempt} outcome={Outcome} durationMs={DurationMs:F0}",
+                    item.OperationId, submit.ProviderPaymentId, dispatchAttempt, "Accepted",
+                    dispatchStopwatch.Elapsed.TotalMilliseconds);
                 break;
 
             case ProviderSubmitStatus.Transient:
@@ -362,18 +367,19 @@ public sealed class OutboxDispatcherService : BackgroundService
                 item.Row.MarkFailedRetryable(
                     DateTimeOffset.UtcNow + OutboxBackoff.ForAttempt(item.Row.AttemptCount));
                 _logger.LogWarning(
-                    "Outbox row scheduled for retry: operationId={OperationId} attempt={AttemptCount} nextAttemptAt={NextAttemptAt} reason={Reason}",
-                    item.OperationId, item.Row.AttemptCount, item.Row.NextAttemptAt, submit.Reason);
+                    "Outbox row scheduled for retry: operationId={OperationId} providerPaymentId={ProviderPaymentId} attempt={Attempt} outcome={Outcome} durationMs={DurationMs:F0} nextAttemptAt={NextAttemptAt} reason={Reason}",
+                    item.OperationId, submit.ProviderPaymentId, dispatchAttempt, "TransientFailure",
+                    dispatchStopwatch.Elapsed.TotalMilliseconds, item.Row.NextAttemptAt, submit.Reason);
                 break;
 
             case ProviderSubmitStatus.Fatal:
                 // Осмысленный отказ провайдера: операция остаётся PROCESSING
-                // (финал — только за callback'ом), запись пересматривается редко.
+                // (финал — только за callback'ом), запись перечитывается позднее.
                 item.Row.RegisterAttempt();
                 item.Row.MarkFailedRetryable(DateTimeOffset.UtcNow + OutboxBackoff.FatalReexamineInterval);
                 _logger.LogError(
-                    "Outbox row hit fatal provider result: operationId={OperationId} reason={Reason}",
-                    item.OperationId, submit.Reason);
+                    "Outbox row hit fatal provider result: operationId={OperationId} attempt={Attempt} outcome={Outcome} durationMs={DurationMs:F1} reason={Reason}",
+                    item.OperationId, dispatchAttempt, "Fatal", dispatchStopwatch.Elapsed.TotalMilliseconds, submit.Reason);
                 break;
 
             default:

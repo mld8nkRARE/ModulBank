@@ -1,3 +1,4 @@
+using PaymentService.Application.Metrics;
 using PaymentService.Application.Repositories;
 using PaymentService.Domain.Events;
 using PaymentService.Domain.Operations;
@@ -57,15 +58,18 @@ public sealed class ApplyReceiptHandler
     private readonly IUnitOfWork _unitOfWork;
     private readonly IOperationRepository _operations;
     private readonly IEventRepository _events;
+    private readonly PaymentMetrics _metrics;
 
     public ApplyReceiptHandler(
         IUnitOfWork unitOfWork,
         IOperationRepository operations,
-        IEventRepository events)
+        IEventRepository events,
+        PaymentMetrics metrics)
     {
         _unitOfWork = unitOfWork;
         _operations = operations;
         _events = events;
+        _metrics = metrics;
     }
 
     /// <param name="receiptResult">Результат квитанции: Success (COMPLETED) или Rejected (REJECTED).</param>
@@ -81,6 +85,7 @@ public sealed class ApplyReceiptHandler
         if (operation is null)
         {
             await transaction.RollbackAsync(cancellationToken);
+            _metrics.ReceiptProcessed("not_found");
             return new ApplyReceiptResult(ApplyReceiptOutcomeKind.NotFound, null!);
         }
 
@@ -119,6 +124,7 @@ public sealed class ApplyReceiptHandler
             case ReceiptApplicationOutcome.ProviderIdConflict:
                 // Рассинхронизация с провайдером: откат, ничего не меняем.
                 await transaction.RollbackAsync(cancellationToken);
+                _metrics.ReceiptProcessed("provider_id_conflict");
                 return new ApplyReceiptResult(ApplyReceiptOutcomeKind.ProviderIdConflict, ToDto(operation));
 
             default:
@@ -128,13 +134,25 @@ public sealed class ApplyReceiptHandler
         await _unitOfWork.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
 
-        return new ApplyReceiptResult(
+        ApplyReceiptOutcomeKind kind =
             outcome == ReceiptApplicationOutcome.Applied
                 ? ApplyReceiptOutcomeKind.Applied
                 : outcome == ReceiptApplicationOutcome.DuplicateIgnored
                     ? ApplyReceiptOutcomeKind.DuplicateIgnored
-                    : ApplyReceiptOutcomeKind.LateConflictIgnored,
-            ToDto(operation));
+                    : ApplyReceiptOutcomeKind.LateConflictIgnored;
+
+        if (kind == ApplyReceiptOutcomeKind.Applied)
+        {
+            _metrics.OperationFinalized(ResultName(receiptResult).ToLowerInvariant());
+            _metrics.ReceiptProcessed("applied");
+        }
+        else
+        {
+            _metrics.ReceiptProcessed(
+                kind == ApplyReceiptOutcomeKind.DuplicateIgnored ? "duplicate" : "late_conflict");
+        }
+
+        return new ApplyReceiptResult(kind, ToDto(operation));
     }
 
     private static EventType OperationEventType(ReceiptResult result)

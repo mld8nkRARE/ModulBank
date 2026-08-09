@@ -3,6 +3,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
+using PaymentService.Application.Metrics;
 using PaymentService.Infrastructure.Outbox;
 using Polly;
 using Polly.Retry;
@@ -37,12 +38,17 @@ public sealed class HttpClientPaymentClient : IProviderPaymentClient
 
     private readonly HttpClient _httpClient;
     private readonly ILogger<HttpClientPaymentClient> _logger;
+    private readonly PaymentMetrics? _metrics;
     private readonly ResiliencePipeline<ProviderSubmitResult> _pipeline;
 
-    public HttpClientPaymentClient(HttpClient httpClient, ILogger<HttpClientPaymentClient> logger)
+    public HttpClientPaymentClient(
+        HttpClient httpClient,
+        ILogger<HttpClientPaymentClient> logger,
+        PaymentMetrics? metrics = null)
     {
         _httpClient = httpClient;
         _logger = logger;
+        _metrics = metrics;
 
         _pipeline = new ResiliencePipelineBuilder<ProviderSubmitResult>()
             .AddRetry(new RetryStrategyOptions<ProviderSubmitResult>
@@ -52,6 +58,7 @@ public sealed class HttpClientPaymentClient : IProviderPaymentClient
                 ShouldHandle = static args => new ValueTask<bool>(ShouldRetry(args.Outcome)),
                 OnRetry = args =>
                 {
+                    _metrics?.ProviderRetryScheduled();
                     _logger.LogInformation(
                         "Provider submit retry scheduled: attempt={NextAttempt} delayMs={DelayMs:F0}",
                         args.AttemptNumber + 2,
@@ -166,8 +173,10 @@ public sealed class HttpClientPaymentClient : IProviderPaymentClient
         }
 
         _logger.LogInformation(
-            "Provider submit attempt: operationId={OperationId} attempt={Attempt} durationMs={DurationMs:F0} outcome={Outcome}",
-            operationId, attemptNumber, stopwatch.Elapsed.TotalMilliseconds, outcome);
+            "Provider submit attempt: operationId={OperationId} providerPaymentId={ProviderPaymentId} attempt={Attempt} durationMs={DurationMs:F0} outcome={Outcome}",
+            operationId, result.ProviderPaymentId, attemptNumber, stopwatch.Elapsed.TotalMilliseconds, outcome);
+
+        _metrics?.ProviderCallAttempt(outcome == "Accepted" ? "success" : "transient_failure");
 
         return result;
     }

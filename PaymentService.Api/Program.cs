@@ -4,13 +4,17 @@ using System.Threading.Channels;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Hosting;
+using OpenTelemetry;
+using OpenTelemetry.Metrics;
 using PaymentService.Api.Contracts;
 using PaymentService.Application;
+using PaymentService.Application.Metrics;
 using PaymentService.Application.Operations;
 using PaymentService.Domain.Operations;
 using PaymentService.Infrastructure;
 using PaymentService.Infrastructure.Outbox;
 using PaymentService.Infrastructure.Persistence;
+using PaymentService.Infrastructure.Telemetry;
 using Serilog;
 using Serilog.Context;
 using Serilog.Formatting.Compact;
@@ -29,6 +33,15 @@ string connectionString = builder.Configuration.GetConnectionString("Payments")
 builder.Services.AddPaymentPersistence(connectionString);
 builder.Services.AddApplication();
 builder.Services.AddPaymentProvider(builder.Configuration);
+
+// Метрики (Промт 9): бизнес-счётчики выставляются через OpenTelemetry,
+// экспортируются в Prometheus text format на эндпоинте /metrics (скрейп).
+// Приватный эндпоинт: в README/контрактах не афишируется.
+builder.Services.AddOpenTelemetry()
+    .WithMetrics(metrics => metrics
+        .AddMeter(PaymentMetrics.MeterName)
+        .AddPrometheusExporter());
+builder.Services.AddSingleton<PaymentMetricsGauges>();
 
 // Фоновый диспетчер outbox: быстрый путь (канал после submit) + recovery-скан.
 // Конфигурация — секция OutboxDispatcher в appsettings.json.
@@ -49,6 +62,9 @@ builder.Services.ConfigureHttpJsonOptions(options =>
 builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 64 * 1024);
 
 var app = builder.Build();
+
+// Гейджи создаются лениво DI: активируем инструменты до первого скрейпа.
+_ = app.Services.GetRequiredService<PaymentMetricsGauges>();
 
 // Глобальный обработчик исключений: полная ошибка в лог, клиенту — нейтральное
 // тело без стектрейсов и внутренних деталей. Битые тела запросов -> 400.
@@ -125,6 +141,11 @@ app.MapGet("/health", async (PaymentDbContext dbContext, CancellationToken reque
     }
 });
 
+// Эндпоинт скрейпа метрик в Prometheus text format (см. регистрацию
+// AddOpenTelemetry выше). GET /metrics не ограничен Kestrel body-limit
+// (у него нет тела запроса).
+app.MapPrometheusScrapingEndpoint("/metrics");
+
 app.MapPost("/operations", async (
     CreateOperationRequest request,
     CreateOperationHandler handler,
@@ -136,33 +157,38 @@ app.MapPost("/operations", async (
         return Results.BadRequest(new { message = validationError });
     }
 
-    try
+    // /operations не имеет operationId в маршруте — он приходит в теле:
+    // кладём его в LogContext до разбора (middleware берёт его только из route).
+    using (LogContext.PushProperty("OperationId", request.OperationId!.Trim()))
     {
-        var operationDto = await handler.HandleAsync(new CreateOperationCommand(
-            request.OperationId!.Trim(),
-            decimal.Parse(request.Amount!, System.Globalization.CultureInfo.InvariantCulture),
-            request.Currency!.Trim(),
-            string.IsNullOrWhiteSpace(request.Description) ? null : request.Description.Trim()),
-            cancellationToken);
-
-        var response = new OperationResponse
+        try
         {
-            OperationId = operationDto.OperationId,
-            Amount = operationDto.Amount,
-            Currency = operationDto.Currency,
-            Description = operationDto.Description,
-            Status = EnumName.ToSnapshot(operationDto.Status),
-            ProviderPaymentId = operationDto.ProviderPaymentId
-        };
-        return Results.Created($"/operations/{operationDto.OperationId}", response);
-    }
-    catch (OperationAlreadyExistsException ex)
-    {
-        return Results.Conflict(new { message = ex.Message });
-    }
-    catch (PaymentService.Domain.Operations.ProviderPaymentIdConflictException ex)
-    {
-        return Results.Conflict(new { message = ex.Message });
+            var operationDto = await handler.HandleAsync(new CreateOperationCommand(
+                request.OperationId!.Trim(),
+                decimal.Parse(request.Amount!, System.Globalization.CultureInfo.InvariantCulture),
+                request.Currency!.Trim(),
+                string.IsNullOrWhiteSpace(request.Description) ? null : request.Description.Trim()),
+                cancellationToken);
+
+            var response = new OperationResponse
+            {
+                OperationId = operationDto.OperationId,
+                Amount = operationDto.Amount,
+                Currency = operationDto.Currency,
+                Description = operationDto.Description,
+                Status = EnumName.ToSnapshot(operationDto.Status),
+                ProviderPaymentId = operationDto.ProviderPaymentId
+            };
+            return Results.Created($"/operations/{operationDto.OperationId}", response);
+        }
+        catch (OperationAlreadyExistsException ex)
+        {
+            return Results.Conflict(new { message = ex.Message });
+        }
+        catch (PaymentService.Domain.Operations.ProviderPaymentIdConflictException ex)
+        {
+            return Results.Conflict(new { message = ex.Message });
+        }
     }
 });
 
@@ -247,39 +273,44 @@ app.MapPost("/receipts", async (
         _ => ReceiptResult.Rejected
     };
 
-    var outcome = await handler.HandleAsync(
-        request.OperationId!.Trim(),
-        request.ProviderPaymentId!.Trim(),
-        result,
-        cancellationToken);
-
-    switch (outcome.Kind)
+    // /receipts также без operationId в маршруте: помещаем в LogContext,
+    // чтобы логи обработки квитанции несли идентификатор операции.
+    using (LogContext.PushProperty("OperationId", request.OperationId!.Trim()))
     {
-        case ApplyReceiptOutcomeKind.NotFound:
-            // Неизвестная операция: провайдер не должен слать по ней квитанции.
-            // Логируем warning с полным телом квитанции для расследования.
-            loggerFactory.CreateLogger("ReceiptsEndpoint").LogWarning(
-                "Receipt for unknown operation ignored: {ReceiptBody}",
-                JsonSerializer.Serialize(request));
-            return Results.NotFound(new { message = $"Operation '{request.OperationId}' was not found." });
+        var outcome = await handler.HandleAsync(
+            request.OperationId!.Trim(),
+            request.ProviderPaymentId!.Trim(),
+            result,
+            cancellationToken);
 
-        case ApplyReceiptOutcomeKind.ProviderIdConflict:
-            // Рассинхронизация с провайдером: сигнальный error в лог.
-            loggerFactory.CreateLogger("ReceiptsEndpoint").LogError(
-                "Receipt providerPaymentId mismatch: operationId={OperationId} existing={Existing} received={Received}",
-                request.OperationId, outcome.Operation.ProviderPaymentId, request.ProviderPaymentId);
-            return Results.Conflict(new
-            {
-                message = $"Receipt providerPaymentId '{request.ProviderPaymentId}' does not match operation '{request.OperationId}'."
-            });
+        switch (outcome.Kind)
+        {
+            case ApplyReceiptOutcomeKind.NotFound:
+                // Неизвестная операция: провайдер не должен слать по ней квитанции.
+                // Логируем warning с полным телом квитанции для расследования.
+                loggerFactory.CreateLogger("ReceiptsEndpoint").LogWarning(
+                    "Receipt for unknown operation ignored: {ReceiptBody}",
+                    JsonSerializer.Serialize(request));
+                return Results.NotFound(new { message = $"Operation '{request.OperationId}' was not found." });
 
-        case ApplyReceiptOutcomeKind.Applied:
-        case ApplyReceiptOutcomeKind.DuplicateIgnored:
-        case ApplyReceiptOutcomeKind.LateConflictIgnored:
-            return Results.NoContent();
+            case ApplyReceiptOutcomeKind.ProviderIdConflict:
+                // Рассинхронизация с провайдером: сигнальный error в лог.
+                loggerFactory.CreateLogger("ReceiptsEndpoint").LogError(
+                    "Receipt providerPaymentId mismatch: operationId={OperationId} existing={Existing} received={Received}",
+                    request.OperationId, outcome.Operation.ProviderPaymentId, request.ProviderPaymentId);
+                return Results.Conflict(new
+                {
+                    message = $"Receipt providerPaymentId '{request.ProviderPaymentId}' does not match operation '{request.OperationId}'."
+                });
 
-        default:
-            return Results.StatusCode(StatusCodes.Status500InternalServerError);
+            case ApplyReceiptOutcomeKind.Applied:
+            case ApplyReceiptOutcomeKind.DuplicateIgnored:
+            case ApplyReceiptOutcomeKind.LateConflictIgnored:
+                return Results.NoContent();
+
+            default:
+                return Results.StatusCode(StatusCodes.Status500InternalServerError);
+        }
     }
 });
 

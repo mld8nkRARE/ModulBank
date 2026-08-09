@@ -1,3 +1,4 @@
+using PaymentService.Application.Metrics;
 using PaymentService.Application.Repositories;
 
 namespace PaymentService.Application.Operations;
@@ -11,15 +12,18 @@ public sealed class CreateOperationHandler
     private readonly IUnitOfWork _unitOfWork;
     private readonly IOperationRepository _operations;
     private readonly IEventRepository _events;
+    private readonly PaymentMetrics _metrics;
 
     public CreateOperationHandler(
         IUnitOfWork unitOfWork,
         IOperationRepository operations,
-        IEventRepository events)
+        IEventRepository events,
+        PaymentMetrics metrics)
     {
         _unitOfWork = unitOfWork;
         _operations = operations;
         _events = events;
+        _metrics = metrics;
     }
 
     public async Task<OperationDto> HandleAsync(CreateOperationCommand command, CancellationToken cancellationToken = default)
@@ -53,6 +57,7 @@ public sealed class CreateOperationHandler
 
         await _unitOfWork.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        _metrics.OperationCreated();
 
         return new OperationDto(
             operation.OperationId,
