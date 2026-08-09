@@ -47,3 +47,12 @@ Desktop.ini
 !.env.example
 appsettings.Local.json
 secrets.json
+
+# Stray local artifacts and internal prompt files (never committed)
+ModulBank.slnx
+ModulBank.csproj
+build.log
+**/bin/
+**/obj/
+README_FOR_PROMT.md
+SYSTEM_PROMT.md
