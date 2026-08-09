@@ -29,6 +29,11 @@ public sealed class ApiFixture : IAsyncLifetime
         // в конфигурации test-host'а (см. Program.cs: GetConnectionString).
         Environment.SetEnvironmentVariable("ConnectionStrings__Payments", _container.GetConnectionString());
 
+        // Диспетчер outbox живёт в том же хосте: провайдер отсутствует — все
+        // обращения будут уходить в никуда (Transient -> FAILED_RETRYABLE),
+        // на API-ответы это не влияет.
+        Environment.SetEnvironmentVariable("PROVIDER_URL", "http://127.0.0.1:1");
+
         Factory = new WebApplicationFactory<Program>();
     }
 

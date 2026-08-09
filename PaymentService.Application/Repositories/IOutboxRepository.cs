@@ -17,4 +17,18 @@ public interface IOutboxRepository
     /// и ту же строку дважды. Должен вызываться в открытой транзакции.
     /// </summary>
     Task<IReadOnlyList<OutboxMessage>> GetDueForDispatchAsync(int limit, DateTimeOffset now, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Возвращает только operation_id due-строк (PENDING/просроченные
+    /// FAILED_RETRYABLE), без блокировок — для recovery-скана диспетчера.
+    /// Сама строка затем блокируется <see cref="GetForUpdateByOperationIdAsync"/>.
+    /// </summary>
+    Task<IReadOnlyList<string>> GetDueOperationIdsAsync(int limit, DateTimeOffset now, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Поодиночный claim строки outbox: FOR UPDATE SKIP LOCKED c тем же due-условием.
+    /// Возвращает null, если строка уже занята другим прогоном, доставлена или
+    /// ещё не «созрела». Требует уже открытую транзакцию.
+    /// </summary>
+    Task<OutboxMessage?> GetForUpdateByOperationIdAsync(string operationId, DateTimeOffset now, CancellationToken cancellationToken = default);
 }

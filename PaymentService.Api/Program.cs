@@ -2,9 +2,12 @@ using System.Text.Json;
 using System.Threading.Channels;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Hosting;
 using PaymentService.Api.Contracts;
 using PaymentService.Application;
 using PaymentService.Application.Operations;
+using PaymentService.Infrastructure;
+using PaymentService.Infrastructure.Outbox;
 using PaymentService.Infrastructure.Persistence;
 using Serilog;
 using Serilog.Context;
@@ -23,17 +26,17 @@ string connectionString = builder.Configuration.GetConnectionString("Payments")
 
 builder.Services.AddPaymentPersistence(connectionString);
 builder.Services.AddApplication();
+builder.Services.AddPaymentProvider(builder.Configuration);
 
-// Канал немедленной подачи в диспетчер outbox: после успешного commit'а
-// submit-ендпоинт толкает сюда operationId; полное поведение диспетчера —
-// Промт 6 (регулярный recovery-скан всё равно подберёт PENDING-записи).
-builder.Services.AddSingleton(_ => Channel.CreateBounded<string>(
-    new BoundedChannelOptions(1024)
-    {
-        FullMode = BoundedChannelFullMode.DropWrite,
-        SingleReader = true,
-        SingleWriter = false
-    }));
+// Фоновый диспетчер outbox: быстрый путь (канал после submit) + recovery-скан.
+// Конфигурация — секция OutboxDispatcher в appsettings.json.
+builder.Services.AddOutboxDispatcher(builder.Configuration);
+
+// Docker не должен убивать процесс SIGKILL'ом раньше, чем диспетчер корректно
+// остановится: grace для начатых HTTP-вызовов 8 с + запас на дообработку
+// очереди. 15 с > 8 с (ShutdownGracePeriod).
+builder.Services.Configure<HostOptions>(options =>
+    options.ShutdownTimeout = TimeSpan.FromSeconds(15));
 
 // Строгая сериализация: неизвестные поля игнорируются (поведение по умолчанию
 // System.Text.Json), лишние/неверные типы отклоняются 400 на этапе привязки.

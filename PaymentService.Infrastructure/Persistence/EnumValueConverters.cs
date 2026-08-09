@@ -32,6 +32,10 @@ internal static class EnumValueConverters
 
     private static TEnum ConvertFrom<TEnum>(string value) where TEnum : struct, Enum
     {
-        return (TEnum)Enum.Parse(typeof(TEnum), value, ignoreCase: true);
+        // В БД значения хранятся в UPPER_SNAKE_CASE (FAILED_RETRYABLE,
+        // PROVIDER_ACCEPTED): нормализуем к именам членов (FailedRetryable,
+        // ProviderAccepted) перед разбором с игнорированием регистра.
+        string normalized = value.Replace("_", "");
+        return (TEnum)Enum.Parse(typeof(TEnum), normalized, ignoreCase: true);
     }
 }
