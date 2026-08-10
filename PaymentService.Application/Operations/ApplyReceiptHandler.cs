@@ -27,10 +27,10 @@ public enum ApplyReceiptOutcomeKind
 public sealed record ApplyReceiptResult(ApplyReceiptOutcomeKind Kind, OperationDto Operation);
 
 /// <summary>
-/// Обработка POST /receipts строго по алгоритму (Промт 0, п.4): вся логика
-/// выполняется внутри одной транзакции с SELECT ... FOR UPDATE на строку
-/// operations, чтобы чтение статуса и его изменение не разбивались на два
-/// раунд-трипа и не гонялись с диспетчером outbox или параллельной квитанцией.
+/// Обработка POST /receipts: вся логика выполняется внутри одной транзакции
+/// с SELECT ... FOR UPDATE на строку operations, чтобы чтение статуса и его
+/// изменение не разбивались на два раунд-трипа и не гонялись с диспетчером
+/// outbox или параллельной квитанцией.
 ///
 /// Ветвление по текущему состоянию:
 ///  - providerPaymentId ещё не задан — ранняя квитанция: проставляем его
@@ -45,10 +45,10 @@ public sealed record ApplyReceiptResult(ApplyReceiptOutcomeKind Kind, OperationD
 ///    с событием (fromStatus -> toStatus) (204).
 ///
 /// Переход возможен и напрямую из CREATED — штатный случай «квитанция пришла
-/// раньше HTTP-ответа провайдера». Согласовано с логикой диспетчера outbox
-/// (Промт 6): если квитанция обогнала диспетчера и уже выставила
-/// providerPaymentId, диспетчер при своём Accepted-ответе увидит его
-/// установленным и не будет перезаписывать.
+/// раньше HTTP-ответа провайдера». Согласовано с логикой диспетчера outbox:
+/// если квитанция обогнала его и уже выставила providerPaymentId, диспетчер
+/// при своём Accepted-ответе увидит идентификатор установленным и не будет
+/// перезаписывать.
 /// </summary>
 public sealed class ApplyReceiptHandler
 {
@@ -107,7 +107,7 @@ public sealed class ApplyReceiptHandler
 
             case ReceiptApplicationOutcome.DuplicateIgnored:
                 // Повторная идентичная квитанция: commit без изменений, событие
-                // не дублируется (прямое требование задания).
+                // не дублируется — квитанции идемпотентны.
                 break;
 
             case ReceiptApplicationOutcome.LateConflictIgnored:

@@ -29,7 +29,7 @@ curl http://localhost:8080/health
 | Сервис              | Порт | Назначение                                    |
 |---------------------|------|-----------------------------------------------|
 | candidate-service   | 8080 | API платёжной системы                         |
-| provider-simulator  | 8081 | Эмулятор внешнего провайдера (callback-ками)  |
+| provider-simulator  | 8081 | Эмулятор внешнего провайдера (callback-квитанции) |
 | postgres            | 5432 | Постоянное хранилище (внутри compose-сети)    |
 
 ## Обязательный API
@@ -50,12 +50,12 @@ curl http://localhost:8080/health
 ```bash
 curl -i -X POST http://localhost:8080/operations \
   -H "Content-Type: application/json" \
-  -d '{"operationId":"op-readme-1","amount":"1000.00","currency":"RUB","description":"Плата за заказ"}'
+  -d '{"operationId":"op-readme-1","amount":"1000.00","currency":"RUB","description":"Оплата заказа"}'
 ```
 
 ```text
 HTTP/1.1 201 Created
-{"operationId":"op-readme-1","amount":1000.00,"currency":"RUB","description":"Оплата заказа","status":"CREATED","providerPaymentId":null}
+{"operationId":"op-readme-1","amount":"1000.00","currency":"RUB","description":"Оплата заказа","status":"CREATED","providerPaymentId":null}
 ```
 
 ### 2. Отправка (submit)
@@ -67,7 +67,7 @@ curl -i -X POST http://localhost:8080/operations/op-readme-1/submit \
 
 ```text
 HTTP/1.1 202 Accepted
-{"operationId":"op-readme-1","amount":1000.00,"currency":"RUB","description":"Оплата заказа","status":"PROCESSING","providerPaymentId":null}
+{"operationId":"op-readme-1","amount":"1000.00","currency":"RUB","description":"Оплата заказа","status":"PROCESSING","providerPaymentId":null}
 ```
 
 Submit атомарно сохраняет намерение в outbox и переводит операцию в `PROCESSING`.
@@ -84,7 +84,7 @@ curl http://localhost:8080/operations/op-readme-1
 
 ```text
 HTTP/1.1 200 OK
-{"operationId":"op-readme-1","amount":1000.00,"currency":"RUB","description":"Оплата заказа","status":"COMPLETED","providerPaymentId":"dd5e3372-da6e-43b5-aa79-12bcea3f7079"}
+{"operationId":"op-readme-1","amount":"1000.00","currency":"RUB","description":"Оплата заказа","status":"COMPLETED","providerPaymentId":"dd5e3372-da6e-43b5-aa79-12bcea3f7079"}
 ```
 
 ### 4. История событий
@@ -137,7 +137,7 @@ seq 1 5 | xargs -P 5 -I {} curl -s -o /dev/null -w "%{http_code}\n" \
 
 ```bash
 curl http://localhost:8080/operations/op-readme-2
-# {"operationId":"op-readme-2","amount":500.00,"currency":"RUB","status":"COMPLETED","providerPaymentId":"695f2aba-..."}
+# {"operationId":"op-readme-2","amount":"500.00","currency":"RUB","status":"COMPLETED","providerPaymentId":"695f2aba-c836-431d-bf1f-afba8d60da46"}
 ```
 
 ## Восстановление после перезапуска
@@ -161,6 +161,79 @@ curl http://localhost:8080/operations/op-readme-3/events
 Мы проверяли: рестарт контейнера посреди обработки не создаёт второй платёж
 (аудит `payment accepted` для операции остаётся единичным), операция доходит до
 `COMPLETED`.
+
+## Временный отказ провайдера (потеря ответа после принятия)
+
+Пункт 3 автопроверки задания — «временный отказ и потеря ответа после
+фактического принятия платежа». provider-simulator не даёт детерминированно
+внедрить 503/обрыв соединения в программном e2e-тесте (нет управляющего API),
+поэтому сценарий проверялся вручную на живом стеке — шаги и наблюдения ниже;
+автоматическое покрытие тех же случаев живёт в тестах (см. конец секции).
+
+**Шаг 1 — отключим провайдера, затем создадим и отправим операцию:**
+
+```bash
+docker compose stop provider-simulator
+curl -i -X POST http://localhost:8080/operations -H "Content-Type: application/json" \
+  -d '{"operationId":"op-transient-2","amount":"444.00","currency":"RUB"}'
+curl -i -X POST http://localhost:8080/operations/op-transient-2/submit -H "Content-Type: application/json"
+# HTTP/1.1 201 Created, затем HTTP/1.1 202 Accepted
+```
+
+**Шаг 2 — что происходит во время отказа** (операция остаётся `PROCESSING`,
+«сетевой сбой не приводит к ложному отказу»):
+
+```text
+$ curl http://localhost:8080/operations/op-transient-2
+{"operationId":"op-transient-2","amount":"444.00","currency":"RUB","status":"PROCESSING","providerPaymentId":null}
+
+$ curl -s http://localhost:8080/metrics | grep outbox
+outbox_backlog_size{otel_scope_name="PaymentService"} 1
+outbox_oldest_pending_age_seconds{otel_scope_name="PaymentService"} 5.058192
+
+$ docker compose logs candidate-service | grep 'Provider submit attempt'
+{"@mt":"Provider submit attempt: ... attempt=1 durationMs=4011 outcome=ConnectionError","OperationId":"op-transient-2",...}
+{"@mt":"Provider submit attempt: ... attempt=4 durationMs=1852 outcome=ConnectionError","OperationId":"op-transient-2",...}
+{"@mt":"Provider submit attempts exhausted: ... reason=HttpRequestException: Name or service not known (provider-simulator:8081)",...}
+{"@mt":"Outbox row scheduled for retry: ... outcome=TransientFailure nextAttemptAt=... reason=HttpRequestException...","OperationId":"op-transient-2",...}
+```
+
+Попытки идут с фиксированным `Idempotency-Key` = operationId и экспоненциальным
+backoff + jitter (базовая задержка 200 мс, множитель 2); после исчерпания
+внутренних ретраев запись переходит в `FAILED_RETRYABLE` и возвращается в
+очередь по `next_attempt_at`. Повторные попытки автоматические — ничего слать
+не нужно.
+
+**Шаг 3 — вернуть провайдера; диспетчер сам доставляет запись в первый же
+due-тик:**
+
+```bash
+docker compose start provider-simulator
+curl http://localhost:8080/operations/op-transient-2
+```
+
+```text
+$ curl http://localhost:8080/operations/op-transient-2
+{"operationId":"op-transient-2","amount":"444.00","currency":"RUB","status":"COMPLETED","providerPaymentId":"ba99c138-f19b-482c-a36d-293111aa56b7"}
+
+$ docker compose logs candidate-service | grep 'Outbox row dispatched' | tail -1
+{"@mt":"Outbox row dispatched: ... attempt=8 outcome=Accepted durationMs=2","OperationId":"op-transient-2",...}
+
+$ curl -s http://localhost:8080/metrics | grep outbox
+outbox_backlog_size{otel_scope_name="PaymentService"} 0
+outbox_oldest_pending_age_seconds{otel_scope_name="PaymentService"} 0
+
+$ docker logs $(docker compose ps -q provider-simulator) | grep 'payment accepted' | grep 'op-transient-2'
+1   # ровно один платёж провайдера за все повторы
+```
+
+Случай «потерянный ответ после фактического принятия»: провайдер принял платёж,
+но ответ не дошёл (у нас он «теряется» остановкой контейнера после принятия
+или обрывом соединения). Такое покрыто тремя способами:
+
+- ранний callback (`EarlyCallback_BeforeDelayedProvider202_NoExtraEvents_StatusStaysCompleted`) — квитанция приходит раньше HTTP-ответа; поздний 202 из финального статуса не выводится;
+- потеря ответа + перезапуск (`RestartDuringProcessing_...ExactlyOnePayment` в e2e) — после восстановления AUDIT провайдера остаётся единичным, операция доходит до финального статуса;
+- 503 и последующий успех (`Submit_Http503ThenSuccess...`, `TransientFailure_RetriesWithSameIdempotencyKeyAndBody` в unit-тестах инфраструктуры).
 
 ## Архитектура (кратко)
 

@@ -22,9 +22,9 @@ public enum SubmitOutcomeKind
 public sealed record SubmitResult(SubmitOutcomeKind Kind, OperationDto Operation);
 
 /// <summary>
-/// Обработка POST /operations/{id}/submit строго по алгоритму (Промт 0, п.1):
-/// одна транзакция БД — SELECT ... FOR UPDATE строки operations, ветвление по
-/// текущему статусу, вставка в outbox_messages + событие + смена статуса, commit.
+/// Обработка POST /operations/{id}/submit: одна транзакция БД —
+/// SELECT ... FOR UPDATE строки operations, ветвление по текущему статусу,
+/// вставка в outbox_messages + событие + смена статуса, commit.
 /// Пессимистичная блокировка строки делает ровно один конкурентный submit
 /// победителем; остальные после её освобождения видят уже не CREATED.
 /// </summary>

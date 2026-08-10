@@ -1,5 +1,7 @@
 using PaymentService.Application.Metrics;
 using PaymentService.Application.Repositories;
+using PaymentService.Domain.Events;
+using PaymentService.Domain.Operations;
 
 namespace PaymentService.Application.Operations;
 
@@ -37,7 +39,7 @@ public sealed class CreateOperationHandler
             throw new OperationAlreadyExistsException(command.OperationId);
         }
 
-        var operation = Domain.Operations.Operation.Create(
+        var operation = Operation.Create(
             command.OperationId,
             command.Amount,
             command.Currency,
@@ -46,11 +48,11 @@ public sealed class CreateOperationHandler
 
         await _operations.AddAsync(operation, cancellationToken);
         await _events.AppendAsync(
-            new Domain.Events.OperationEvent(
+            new OperationEvent(
                 operation.OperationId,
-                Domain.Events.EventType.Created,
+                EventType.Created,
                 fromStatus: null,
-                toStatus: Domain.Operations.OperationStatus.Created,
+                toStatus: OperationStatus.Created,
                 message: "Operation created",
                 occurredAt: DateTimeOffset.UtcNow),
             cancellationToken);
