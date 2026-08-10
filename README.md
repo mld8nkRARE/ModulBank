@@ -50,12 +50,12 @@ curl http://localhost:8080/health
 ```bash
 curl -i -X POST http://localhost:8080/operations \
   -H "Content-Type: application/json" \
-  -d '{"operationId":"op-readme-1","amount":"1000.00","currency":"RUB","description":"Оплата заказа"}'
+  -d '{"operationId":"op-readme-1","amount":"1000.00","currency":"RUB","description":"Payment description"}'
 ```
 
 ```text
 HTTP/1.1 201 Created
-{"operationId":"op-readme-1","amount":"1000.00","currency":"RUB","description":"Оплата заказа","status":"CREATED","providerPaymentId":null}
+{"operationId":"op-readme-1","amount":"1000.00","currency":"RUB","description":"Payment description","status":"CREATED","providerPaymentId":null}
 ```
 
 ### 2. Отправка (submit)
@@ -67,7 +67,7 @@ curl -i -X POST http://localhost:8080/operations/op-readme-1/submit \
 
 ```text
 HTTP/1.1 202 Accepted
-{"operationId":"op-readme-1","amount":"1000.00","currency":"RUB","description":"Оплата заказа","status":"PROCESSING","providerPaymentId":null}
+{"operationId":"op-readme-1","amount":"1000.00","currency":"RUB","description":"Payment description","status":"PROCESSING","providerPaymentId":null}
 ```
 
 Submit атомарно сохраняет намерение в outbox и переводит операцию в `PROCESSING`.
@@ -84,7 +84,7 @@ curl http://localhost:8080/operations/op-readme-1
 
 ```text
 HTTP/1.1 200 OK
-{"operationId":"op-readme-1","amount":"1000.00","currency":"RUB","description":"Оплата заказа","status":"COMPLETED","providerPaymentId":"dd5e3372-da6e-43b5-aa79-12bcea3f7079"}
+{"operationId":"op-readme-1","amount":"1000.00","currency":"RUB","description":"Payment description","status":"COMPLETED","providerPaymentId":"dd5e3372-da6e-43b5-aa79-12bcea3f7079"}
 ```
 
 ### 4. История событий
