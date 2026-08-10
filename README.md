@@ -235,6 +235,96 @@ $ docker logs $(docker compose ps -q provider-simulator) | grep 'payment accepte
 - потеря ответа + перезапуск (`RestartDuringProcessing_...ExactlyOnePayment` в e2e) — после восстановления AUDIT провайдера остаётся единичным, операция доходит до финального статуса;
 - 503 и последующий успех (`Submit_Http503ThenSuccess...`, `TransientFailure_RetriesWithSameIdempotencyKeyAndBody` в unit-тестах инфраструктуры).
 
+## Повторная и запоздалая конфликтующая квитанция
+
+Отдельный пункт автопроверки задания: квитанции идемпотентны и не могут
+«переиграть» финальный статус. Квитанцию можно слать руками в любой момент —
+повторные и конфликтующие обрабатываются без изменения состояния. Возьмём
+свежую операцию и дождёмся её normal-завершения:
+
+```bash
+curl -i -X POST http://localhost:8080/operations -H "Content-Type: application/json" \
+  -d '{"operationId":"op-receipt-1","amount":"777.00","currency":"RUB"}'   # 201
+curl -i -X POST http://localhost:8080/operations/op-receipt-1/submit \
+  -H "Content-Type: application/json"                                       # 202
+curl http://localhost:8080/operations/op-receipt-1     # через пару секунд
+```
+
+```text
+{"operationId":"op-receipt-1","amount":"777.00","currency":"RUB","description":null,"status":"COMPLETED","providerPaymentId":"6fba71f9-9d82-49a0-8956-cf32f4be4748"}
+```
+
+**Шаг 1 — повторная (идентичная) квитанция** — `204`, никаких новых событий:
+
+```bash
+curl -i -X POST http://localhost:8080/receipts -H "Content-Type: application/json" \
+  -d '{"operationId":"op-receipt-1","providerPaymentId":"6fba71f9-9d82-49a0-8956-cf32f4be4748","result":"COMPLETED"}'
+```
+
+```text
+HTTP/1.1 204 No Content
+```
+
+Дубликат не порождает ни события, ни нового перехода: `COMPLETED` в истории
+событий остаётся ровно один.
+
+**Шаг 2 — запоздалая конфликтующая квитанция** (`REJECTED` после финального
+`COMPLETED`) — `204`, пишется событие `RECEIPT_IGNORED`, статус не меняется:
+
+```bash
+curl -i -X POST http://localhost:8080/receipts -H "Content-Type: application/json" \
+  -d '{"operationId":"op-receipt-1","providerPaymentId":"6fba71f9-9d82-49a0-8956-cf32f4be4748","result":"REJECTED"}'
+```
+
+```text
+HTTP/1.1 204 No Content
+```
+
+```bash
+curl http://localhost:8080/operations/op-receipt-1/events
+```
+
+```text
+[..., {"eventId":4,"type":"COMPLETED","fromStatus":"PROCESSING","toStatus":"COMPLETED","occurredAt":"..."},
+ {"eventId":5,"type":"RECEIPT_IGNORED","fromStatus":"COMPLETED","toStatus":"COMPLETED",
+  "message":"Late conflicting receipt ignored: current=COMPLETED, received=REJECTED",
+  "occurredAt":"2026-08-10T14:24:01.522777+00:00"}]
+```
+
+`GET /operations/op-receipt-1` по-прежнему возвращает `status: COMPLETED` с тем же
+`providerPaymentId`.
+
+**Шаг 3 — квитанция с чужим `providerPaymentId`** — `409 Conflict`
+(рассинхронизация с провайдером, сигнальный error в лог):
+
+```bash
+curl -i -X POST http://localhost:8080/receipts -H "Content-Type: application/json" \
+  -d '{"operationId":"op-receipt-1","providerPaymentId":"11111111-2222-3333-4444-555555555555","result":"COMPLETED"}'
+```
+
+```text
+HTTP/1.1 409 Conflict
+{"message":"Receipt providerPaymentId '11111111-2222-3333-4444-555555555555' does not match operation 'op-receipt-1'."}
+```
+
+Аудит провайдера после всех трёх шагов:
+
+```bash
+docker logs $(docker compose ps -q provider-simulator) | grep 'payment accepted' | grep 'op-receipt-1'
+```
+
+```text
+{"time":"2026-08-10T14:21:24.184494166Z","level":"INFO","msg":"payment accepted","operationId":"op-receipt-1","providerPaymentId":"6fba71f9-9d82-49a0-8956-cf32f4be4748","correlationId":"op-receipt-1","replay":false}
+```
+
+Строка ровно одна: квитанции влияют только на статус операции, платёж провайдера
+повторно не отправляется и не переигрывается.
+
+Автоматическое покрытие тех же случаев: ветки `ApplyReceiptOutcomeKind` в
+`PaymentService.Application/Operations/ApplyReceiptHandler.cs` и гонка
+10 параллельных одинаковых квитанций (ровно одно событие финализации) в
+интеграционных тестах Api.
+
 ## Архитектура (кратко)
 
 - **Transactional Outbox**: `submit` в одной транзакции записывает `PROCESSING` +
