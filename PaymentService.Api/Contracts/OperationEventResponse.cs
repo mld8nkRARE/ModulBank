@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using PaymentService.Application.Operations;
 using PaymentService.Domain.Events;
 using PaymentService.Domain.Operations;
 
@@ -33,7 +34,7 @@ public sealed record OperationEventResponse
         return From((e.EventId, e.Type, e.FromStatus, e.ToStatus, e.Message, e.OccurredAt));
     }
 
-    public static OperationEventResponse FromDomain(PaymentService.Application.Operations.OperationEventDto e)
+    public static OperationEventResponse FromDomain(OperationEventDto e)
     {
         return From((e.EventId, e.Type, e.FromStatus, e.ToStatus, e.Message, e.OccurredAt));
     }

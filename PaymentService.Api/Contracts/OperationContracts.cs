@@ -1,4 +1,6 @@
+using System.Globalization;
 using System.Text.Json.Serialization;
+using PaymentService.Application.Operations;
 using PaymentService.Domain.Operations;
 
 namespace PaymentService.Api.Contracts;
@@ -31,7 +33,7 @@ public sealed record OperationResponse
     public string OperationId { get; init; } = null!;
 
     [JsonPropertyName("amount")]
-    public decimal Amount { get; init; }
+    public string Amount { get; init; } = null!;
 
     [JsonPropertyName("currency")]
     public string Currency { get; init; } = null!;
@@ -50,7 +52,7 @@ public sealed record OperationResponse
         return new OperationResponse
         {
             OperationId = operation.OperationId,
-            Amount = operation.Amount,
+            Amount = operation.Amount.ToString("0.00", CultureInfo.InvariantCulture),
             Currency = operation.Currency,
             Description = operation.Description,
             Status = EnumName.ToSnapshot(operation.Status),
@@ -58,12 +60,12 @@ public sealed record OperationResponse
         };
     }
 
-    public static OperationResponse FromDto(PaymentService.Application.Operations.OperationDto dto)
+    public static OperationResponse FromDto(OperationDto dto)
     {
         return new OperationResponse
         {
             OperationId = dto.OperationId,
-            Amount = dto.Amount,
+            Amount = dto.Amount.ToString("0.00", CultureInfo.InvariantCulture),
             Currency = dto.Currency,
             Description = dto.Description,
             Status = EnumName.ToSnapshot(dto.Status),

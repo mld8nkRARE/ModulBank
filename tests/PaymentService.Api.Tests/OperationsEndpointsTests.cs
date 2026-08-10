@@ -49,7 +49,7 @@ public sealed class OperationsEndpointsTests
         var operation = await response.Content.ReadFromJsonAsync<OperationResponse>();
         Assert.NotNull(operation);
         Assert.Equal("op-create-201", operation!.OperationId);
-        Assert.Equal(100.00m, operation.Amount);
+        Assert.Equal("100.00", operation.Amount);
         Assert.Equal("RUB", operation.Currency);
         Assert.Equal("Payment for the order", operation.Description);
         Assert.Equal("CREATED", operation.Status);
@@ -134,7 +134,7 @@ public sealed class OperationsEndpointsTests
         var operation = await response.Content.ReadFromJsonAsync<OperationResponse>();
         Assert.NotNull(operation);
         Assert.Equal(operationId, operation!.OperationId);
-        Assert.Equal(42.10m, operation.Amount);
+        Assert.Equal("42.10", operation.Amount);
         Assert.Equal("CREATED", operation.Status);
     }
 
